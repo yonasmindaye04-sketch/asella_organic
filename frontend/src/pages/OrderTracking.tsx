@@ -55,6 +55,10 @@ interface Order {
 }
 
 const ORDER_STATUSES = ['Pending', 'Confirmed', 'Packed', 'In Transit', 'Delivered', 'Cancelled', 'Issue'];
+
+// Rows per request when loading orders. 2000 is the server-side maximum for
+// GET /api/orders, so a single request covers the entire order book.
+const ORDER_PAGE_SIZE = 2000;
 const LEGACY_STATUS_MAP: Record<string, string> = {
   Processing: 'Confirmed',
   'Out for Delivery': 'In Transit',
@@ -218,20 +222,52 @@ const OrderTracking: React.FC = () => {
     setLoading(true);
     setError('');
     try {
-      const first = await api.get<Order[]>('/api/orders?page=1&limit=100');
-      if (first.success) {
-        let all = first.data || [];
-        const pages = first.meta?.pages || 1;
-        if (pages > 1) {
-          const rest = await Promise.all(
-            Array.from({ length: pages - 1 }, (_, i) => api.get<Order[]>(`/api/orders?page=${i + 2}&limit=100`))
-          );
-          all = all.concat(...rest.filter(r => r.success && r.data).flatMap(r => r.data || []));
-        }
-        setOrders(all);
-      } else {
+      // One request carries the whole order book. `limit` is the server-side
+      // maximum for GET /api/orders, so a single call covers every order the
+      // business currently has instead of one request per 100 rows.
+      //
+      // This used to fan out to `meta.pages` parallel requests of 100 rows
+      // each. On a slow mobile connection one of those requests failing was
+      // enough to reject the whole batch, the page kept zero orders and
+      // showed the browser's raw network error ("Load failed" on Safari,
+      // "Failed to fetch" on Chrome) instead of any order list.
+      const first = await api.get<Order[]>(`/api/orders?page=1&limit=${ORDER_PAGE_SIZE}`);
+      if (!first.success) {
         setError(first.error || 'Failed to fetch orders');
+        return;
       }
+
+      let all = first.data || [];
+      const pages = first.meta?.pages || 1;
+
+      if (pages > 1) {
+        // The order book outgrew one request. Fetch the remaining pages
+        // concurrently, but settle them individually: a page that fails is
+        // reported and skipped, and the pages that did load are still shown.
+        const settled = await Promise.allSettled(
+          Array.from({ length: pages - 1 }, (_, i) =>
+            api.get<Order[]>(`/api/orders?page=${i + 2}&limit=${ORDER_PAGE_SIZE}`)
+          )
+        );
+
+        const failedPages: number[] = [];
+        settled.forEach((result, i) => {
+          if (result.status === 'fulfilled' && result.value.success && result.value.data) {
+            all = all.concat(result.value.data);
+          } else {
+            failedPages.push(i + 2);
+          }
+        });
+
+        if (failedPages.length > 0) {
+          setError(
+            `Some order pages could not be loaded (${failedPages.join(', ')}). ` +
+            `Showing the ${all.length} orders that did load.`
+          );
+        }
+      }
+
+      setOrders(all);
     } catch (err: unknown) {
       const error = err as { message?: string };
       setError(error.message || 'Error connecting to database');

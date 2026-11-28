@@ -277,3 +277,70 @@ describe("GET /api/notifications/summary", () => {
     expect(total).toBe(low_stock + stock_request + new_order + vendor);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Delivery driver identity
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * A driver's orders are stamped with their TELEGRAM HANDLE, because that is
+ * what the Telegram callback carries. The same person signs into the
+ * dashboard with their STAFF USERNAME. When the two differ, matching only
+ * the login username hid every order the driver had actually delivered from
+ * their notification feed and unread counter.
+ */
+describe("delivery driver notifications match orders by Telegram handle too", () => {
+  const DRIVER_USERNAME = `drv_notif_${TEST_TS}`;
+  const DRIVER_HANDLE   = `drv_handle_${TEST_TS}`;
+  const ORDER_ID        = `ORD-DRV-${TEST_TS}`;
+
+  let driverToken: string;
+
+  beforeAll(async () => {
+    const hash = await bcrypt.hash("TestPass123!", 10);
+    await pool.query(
+      `INSERT INTO staff_users (id, username, email, password_hash, full_name, role, active, telegram_username)
+       VALUES (UUID(), ?, ?, ?, 'Driver Tester', 'delivery', true, ?)
+       ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash),
+                           role = 'delivery', telegram_username = VALUES(telegram_username)`,
+      [DRIVER_USERNAME, `drv_${TEST_TS}@asella.test`, hash, DRIVER_HANDLE]
+    );
+
+    const login = await request(app)
+      .post("/api/auth/login")
+      .send({ email: `drv_${TEST_TS}@asella.test`, password: "TestPass123!" });
+    driverToken = login.body.data.token;
+
+    // The order is assigned under the TELEGRAM HANDLE, not the username.
+    await pool.query(
+      `INSERT INTO orders (id, source, customer_name, phone, location, city, total, status, order_type, assigned_to, created_at)
+       VALUES (?, 'phone', 'Driver Test Customer', '+251911000000', 'Bole', 'Addis Ababa', 500, 'Delivered', 'delivery', ?, NOW())`,
+      [ORDER_ID, DRIVER_HANDLE]
+    );
+  });
+
+  afterAll(async () => {
+    await pool.query(`DELETE FROM orders WHERE id = ?`, [ORDER_ID]);
+    await pool.query(`DELETE FROM staff_users WHERE username = ?`, [DRIVER_USERNAME]);
+  });
+
+  it("includes an order assigned to the driver's Telegram handle", async () => {
+    const res = await request(app)
+      .get("/api/notifications?category=delivery_assigned&since=2000-01-01")
+      .set("Authorization", `Bearer ${driverToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    const ids: string[] = (res.body.data || []).map((n: any) => n.id);
+    expect(ids).toContain(ORDER_ID);
+  });
+
+  it("counts that order in the delivery_assigned summary", async () => {
+    const res = await request(app)
+      .get("/api/notifications/summary?since=2000-01-01")
+      .set("Authorization", `Bearer ${driverToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.delivery_assigned).toBeGreaterThanOrEqual(1);
+  });
+});

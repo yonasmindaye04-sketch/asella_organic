@@ -24,6 +24,7 @@ import {
   deleteWebhook,
   initBotConfiguration,
   sendTelegramPush,
+  escapeMarkdown,
 } from "../lib/telegram.js";
 import { mirrorDeliveryAssignmentToSheets, mirrorOrderStatusToSheets } from "../lib/sheets.js";
 import { validateTelegramInitData } from "../lib/telegram-auth.js";
@@ -49,10 +50,6 @@ function getStoreUrl(): string {
 }
 
 const verifyTelegramWebhook = (token?: string) => token === process.env.TELEGRAM_WEBHOOK_SECRET;
-
-function escapeMarkdown(text: string): string {
-  return text.replace(/([_*[\]()~`>#+\-=|{}.!])/g, "\\$1");
-}
 
 // ─── Mini App request authentication ──────────────────────────────────
 // Telegram Mini App endpoints that expose customer data require a
@@ -1153,7 +1150,13 @@ async function handleCallback(query: any): Promise<void> {
         const orderId = data.replace("delivery_accept_", "");
         const driverChatId = from?.id;
         const driverTag = from?.username;
-        const driverDisplayName = from?.first_name || "Driver";
+        // Telegram splits a person's name into first_name and last_name.
+        // Showing only the first name left the group message reading
+        // "Accepted by: Kaleb" for a driver the staff know as
+        // "Kaleb Nyambura", which is hard to attribute when several
+        // drivers share a first name.
+        const driverDisplayName =
+          [from?.first_name, from?.last_name].filter(Boolean).join(" ") || "Driver";
         const driverUsername = driverTag || `delivery_${driverChatId || 'unknown'}`;
         const messageId = message?.message_id;
         const groupChatId = process.env.TELEGRAM_DELIVERY_GROUP_ID;
@@ -1305,7 +1308,8 @@ async function handleCallback(query: any): Promise<void> {
       const orderId = data.replace("delivery_reject_", "");
       const driverChatId = from?.id;
       const driverUsername = from?.username || `delivery_${driverChatId || 'unknown'}`;
-      const driverDisplayName = from?.first_name || "Driver";
+      const driverDisplayName =
+        [from?.first_name, from?.last_name].filter(Boolean).join(" ") || "Driver";
       const rejectMessageId = message?.message_id;
       const rejectChatId = message?.chat?.id ?? process.env.TELEGRAM_DELIVERY_GROUP_ID;
 

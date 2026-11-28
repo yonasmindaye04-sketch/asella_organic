@@ -19,6 +19,133 @@ import { createLogger } from "../lib/logger.js";
 
 const router = Router();
 
+/**
+ * The identifiers a delivery order can be filed under.
+ *
+ * When a driver accepts an order from the Telegram delivery group, the
+ * order is stamped with the driver's TELEGRAM HANDLE (`assigned_to` and
+ * `delivery_assignments.driver_username`), because that is what the
+ * callback query carries. The same person, however, signs into the web
+ * dashboard with their STAFF USERNAME. Those two strings are different for
+ * most drivers — e.g. staff username `kalkidan` against Telegram handle
+ * `kalu_lu`.
+ *
+ * Matching only on the login username therefore hid almost every order a
+ * driver had actually delivered: the delivery notification channel and its
+ * unread counter came up empty while the graph and CSV exports (which
+ * match on the handle as well) showed the work.
+ *
+ * So the driver's identity is a SET, not a single string: the staff
+ * username, the Telegram handle, and the chat-id fallback the bot writes
+ * when a driver has no @handle at all.
+ */
+interface DriverIdentity {
+  username: string;
+  telegramUsername: string | null;
+  telegramChatId: string | null;
+}
+
+/**
+ * Load the identifiers a driver may have orders filed under.
+ *
+ * Falls back to the username alone for accounts with no linked Telegram
+ * account, and to an empty handle so the SQL keeps its original shape.
+ */
+async function resolveDriverIdentity(staffId: string | undefined, username: string): Promise<DriverIdentity> {
+  if (!staffId) {
+    return { username, telegramUsername: null, telegramChatId: null };
+  }
+  try {
+    const [rows] = await pool.query(
+      `SELECT telegram_username, telegram_chat_id FROM staff_users WHERE id = ? LIMIT 1`,
+      [staffId]
+    ) as [any[], any];
+    const row = rows[0];
+    return {
+      username,
+      telegramUsername: row?.telegram_username ?? null,
+      telegramChatId: row?.telegram_chat_id != null ? String(row.telegram_chat_id) : null,
+    };
+  } catch (err) {
+    console.error("[notifications] Failed to resolve driver telegram identity:", err);
+    return { username, telegramUsername: null, telegramChatId: null };
+  }
+}
+
+/**
+ * Every string a driver's orders may be filed under, as a de-duplicated list.
+ *
+ * `assigned_to` has accumulated three shapes over time:
+ *   - `Kalu_lu`            the bare Telegram handle (current format)
+ *   - `@Kalu_lu (6145…)`   handle plus chat id (an earlier format)
+ *   - `delivery_6145…`     the chat id on its own, for a driver with no
+ *                           @handle at all
+ * so the handle is matched as a substring rather than compared exactly.
+ */
+function driverNameCandidates(driver: DriverIdentity): string[] {
+  const candidates = new Set<string>();
+  const add = (v: string | null | undefined) => {
+    if (typeof v === "string") {
+      const trimmed = v.trim();
+      if (trimmed) candidates.add(trimmed);
+    }
+  };
+
+  add(driver.username);
+  add(driver.telegramUsername);
+
+  // The chat id, and the `delivery_<chatId>` form the bot writes when the
+  // driver has no @handle.
+  if (driver.telegramChatId) {
+    add(driver.telegramChatId);
+    add(`delivery_${driver.telegramChatId}`);
+  }
+
+  return Array.from(candidates);
+}
+
+/**
+ * Build the match for "orders belonging to this driver".
+ *
+ * Both `orders.assigned_to` and `delivery_assignments.driver_username` are
+ * checked, because an order records the driver in one place, the other, or
+ * both, depending on how it was claimed.
+ *
+ * Each identifier is matched exactly AND as a substring. The exact match is
+ * the fast path; the substring match is what lets the older
+ * `@handle (chat id)` shape still be found by `handle`.
+ *
+ * Returns the SQL fragment and its bound parameters, in order.
+ */
+function buildDriverMatch(
+  columns: string[],
+  driver: DriverIdentity,
+  candidates: string[],
+): { sql: string; params: any[] } {
+  if (candidates.length === 0) {
+    return { sql: `${columns[0]} = ?`, params: [driver.username] };
+  }
+
+  const params: any[] = [];
+  const clauses: string[] = [];
+
+  for (const column of columns) {
+    const exactPlaceholders = candidates.map((c) => {
+      params.push(c);
+      return "?";
+    });
+    clauses.push(`${column} IN (${exactPlaceholders.join(", ")})`);
+
+    const likePlaceholders = candidates.map((c) => {
+      params.push(`%${c}%`);
+      return "?";
+    });
+    clauses.push(`${column} LIKE ${likePlaceholders.join(" OR ")}`);
+  }
+
+  return { sql: `(${clauses.join(" OR ")})`, params };
+}
+
 // ─── GET /api/notifications ───────────────────────────────────────────────────
 
 router.get(
@@ -47,6 +174,14 @@ router.get(
 
       // ── DEDICATED DELIVERY NOTIFICATION CHANNEL ─────────────────────────────
       if (isDriver) {
+        const driver = await resolveDriverIdentity(staffId, username);
+        const driverNames = driverNameCandidates(driver);
+        const assignedMatch = buildDriverMatch(
+          ["o.assigned_to", "da.driver_username"],
+          driver,
+          driverNames
+        );
+
         // 1. Deliveries directly assigned to this driver
         if (!category || category === "delivery_assigned") {
           const [assignedRows] = await pool.query(
@@ -71,11 +206,11 @@ router.get(
                ) AS metadata
              FROM orders o
              LEFT JOIN delivery_assignments da ON da.order_id = o.id
-             WHERE (o.assigned_to = ? OR da.driver_username = ?)
+             WHERE ${assignedMatch.sql}
                AND o.created_at >= ?
              ORDER BY o.created_at DESC
              LIMIT 50`,
-            [username, username, SINCE]
+            [...assignedMatch.params, SINCE]
           ) as [any[], any];
           notifications.push(...(assignedRows || []));
         }
@@ -323,12 +458,20 @@ router.get(
 
     try {
       if (isDriver) {
+        const driver = await resolveDriverIdentity(staffId, username);
+        const driverNames = driverNameCandidates(driver);
+        const assignedMatch = buildDriverMatch(
+          ["o.assigned_to", "da.driver_username"],
+          driver,
+          driverNames
+        );
+
         const [[assignedRow]] = await pool.query(
           `SELECT COUNT(DISTINCT o.id) AS cnt FROM orders o
            LEFT JOIN delivery_assignments da ON da.order_id = o.id
-           WHERE (o.assigned_to = ? OR da.driver_username = ?)
+           WHERE ${assignedMatch.sql}
              AND o.created_at >= ?`,
-          [username, username, SINCE]
+          [...assignedMatch.params, SINCE]
         ) as [any[], any];
 
         const [[pendingRow]] = await pool.query(

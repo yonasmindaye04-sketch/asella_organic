@@ -9,11 +9,24 @@
  * This solves the "multiple users behind one corporate NAT share one
  * bucket" problem. The IP key is the fallback when auth isn't present
  * (e.g. /api/auth/login before login).
+ *
+ * Which tier applies depends on the limiter, because the limiters guard
+ * different things:
+ *   - `generalRateLimit` and `smsSendRateLimit` count per user. `generalRateLimit`
+ *     is the dashboard's read budget: one staff member hammering the Order
+ *     Tracking screen must not spend the budget of every colleague on the
+ *     same office connection. `smsSendRateLimit` already ran after
+ *     `authenticate`, so it was always per-user.
+ *   - `loginRateLimit`, `orderRateLimit`, `uploadRateLimit` and
+ *     `orderTrackRateLimit` stay keyed on the IP. They guard unauthenticated
+ *     public surfaces, and a cap that can be sidestepped by rotating
+ *     accounts is not a cap.
  */
 
 import { Request, Response, NextFunction } from "express";
 import { LRUCache } from "lru-cache";
 import { createClient } from "redis";
+import { verifyJwt } from "../config/jwtSecret.js";
 
 let redisClient: ReturnType<typeof createClient> | null = null;
 
@@ -95,14 +108,74 @@ function getIp(req: Request): string {
 }
 
 /**
- * Build a stable per-request key. If the request is authenticated
- * (req.user is populated by the auth middleware), we key on user id.
- * Otherwise we fall back to the IP.
+ * Resolve the authenticated staff id for rate-limit keying, if any.
+ *
+ * `generalRateLimit` is mounted in app.ts BEFORE the routers, so the
+ * route-level `authenticate` middleware has not run yet and `req.user` is
+ * always undefined there. That made the per-user tier of this limiter
+ * unreachable: every authenticated staff member shared the single IP
+ * bucket of whatever network they were on.
+ *
+ * That matters in production: the dashboard is used from a shared office
+ * network and from mobile hotspots, so one staff member reloading the
+ * Order Tracking screen could exhaust the bucket for everybody else and
+ * hand them a 429 instead of their order list.
+ *
+ * The token is verified statelessly with the same verifier `authenticate`
+ * uses, so this costs one signature check and no database round trip. A
+ * missing, malformed or expired token simply falls back to the IP key —
+ * the request is rejected with 401 by `authenticate` a moment later
+ * anyway.
  */
-function getRateLimitKey(req: Request): string {
+function getAuthenticatedUserId(req: Request): string | undefined {
+  // Already populated when a limiter is mounted after `authenticate`.
   const user = (req as any).user as { id?: string } | undefined;
   if (user && typeof user.id === "string" && user.id.length > 0) {
-    return `user:${user.id}`;
+    return user.id;
+  }
+
+  // Cookie (browser) first, then Bearer header (API clients) — the same
+  // precedence `authenticate` uses.
+  let token: string | undefined = req.cookies?.access_token;
+  if (!token) {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith("Bearer ")) token = authHeader.slice(7);
+  }
+  if (!token) return undefined;
+
+  try {
+    const payload = verifyJwt<{ id?: string }>(token);
+    if (typeof payload.id === "string" && payload.id.length > 0) return payload.id;
+  } catch {
+    // Invalid or expired token — fall back to the IP key. `authenticate`
+    // will reject the request with 401 regardless.
+  }
+  return undefined;
+}
+
+/**
+ * Build a stable per-request key.
+ *
+ * `perUser` decides which axis the budget is counted on:
+ *
+ *   - `true`  — the actor is the signed-in staff member, so the budget is
+ *               counted per account. Used by `generalRateLimit`, which
+ *               exists to keep one dashboard session from flooding the
+ *               API. Counting it per IP punished every co-worker on the
+ *               same office connection for one person's activity.
+ *   - `false` — the actor is the network origin, so the budget stays on
+ *               the IP. Used by the limiters that guard abuse of a
+ *               *public* surface (login attempts, receipt uploads, order
+ *               creation, public order tracking). Those endpoints are
+ *               reachable without a session, so keying them on a token
+ *               would let anyone holding one account sidestep the cap by
+ *               rotating accounts — the very thing the cap exists to
+ *               prevent.
+ */
+function getRateLimitKey(req: Request, perUser: boolean): string {
+  if (perUser) {
+    const userId = getAuthenticatedUserId(req);
+    if (userId) return `user:${userId}`;
   }
   return `ip:${getIp(req)}`;
 }
@@ -112,7 +185,7 @@ const loginCache   = makeCache(5 * 60 * 1_000);
 const orderCache   = makeCache(5 * 60 * 1_000);  // 5 minutes for order creation
 
 export async function generalRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const allowed = await check(generalCache, "general", getRateLimitKey(req), 600, 60 * 1_000);
+  const allowed = await check(generalCache, "general", getRateLimitKey(req, true), 600, 60 * 1_000);
   if (!allowed) {
     res.status(429).json({ success: false, error: "Too many requests. Try again in a minute." });
     return;
@@ -121,7 +194,7 @@ export async function generalRateLimit(req: Request, res: Response, next: NextFu
 }
 
 export async function loginRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const allowed = await check(loginCache, "login", getRateLimitKey(req), 10, 5 * 60 * 1_000);
+  const allowed = await check(loginCache, "login", getRateLimitKey(req, false), 10, 5 * 60 * 1_000);
   if (!allowed) {
     res.status(429).json({ success: false, error: "Too many login attempts. Wait 5 minutes." });
     return;
@@ -130,7 +203,7 @@ export async function loginRateLimit(req: Request, res: Response, next: NextFunc
 }
 
 export async function orderRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const allowed = await check(orderCache, "order", getRateLimitKey(req), 10, 5 * 60 * 1_000);
+  const allowed = await check(orderCache, "order", getRateLimitKey(req, false), 10, 5 * 60 * 1_000);
   if (!allowed) {
     res.status(429).json({ success: false, error: "Too many orders. Maximum 10 orders per 5 minutes." });
     return;
@@ -157,7 +230,7 @@ export async function orderRateLimit(req: Request, res: Response, next: NextFunc
 const trackCache = makeCache(15 * 60 * 1_000);
 
 export async function orderTrackRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const allowed = await check(trackCache, "track", getRateLimitKey(req), 30, 15 * 60 * 1_000);
+  const allowed = await check(trackCache, "track", getRateLimitKey(req, false), 30, 15 * 60 * 1_000);
   if (!allowed) {
     res.status(429).json({
       success: false,
@@ -171,7 +244,7 @@ export async function orderTrackRateLimit(req: Request, res: Response, next: Nex
 const uploadCache = makeCache(5 * 60 * 1_000);
 
 export async function uploadRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const allowed = await check(uploadCache, "upload", getRateLimitKey(req), 10, 5 * 60 * 1_000);
+  const allowed = await check(uploadCache, "upload", getRateLimitKey(req, false), 10, 5 * 60 * 1_000);
   if (!allowed) {
     res.status(429).json({
       success: false,
@@ -205,7 +278,7 @@ export async function smsSendRateLimit(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
-  const allowed = await check(smsCache, "sms-send", getRateLimitKey(req), 20, 10 * 60 * 1_000);
+  const allowed = await check(smsCache, "sms-send", getRateLimitKey(req, true), 20, 10 * 60 * 1_000);
   if (!allowed) {
     res
       .status(429)

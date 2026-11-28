@@ -77,15 +77,67 @@ import {
   sendVendorPO,
   sendMorningBriefing,
   enforceStringValue,
+  escapeMarkdown,
+  escapeCodeSpan,
 } from "../../src/lib/telegram.js";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Escaping
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("escapeMarkdown", () => {
+  /**
+   * Messages are sent with `parse_mode: "Markdown"` — Telegram's LEGACY
+   * Markdown, whose reserved characters are only `_`, `*`, `` ` `` and `[`.
+   *
+   * Escaping the larger MarkdownV2 set introduced visible backslashes: in
+   * legacy Markdown a backslash before an ordinary character is KEPT, so
+   * every order id reached the delivery group as
+   * `ORD\-20261031\-CEAAD661` and every total as `ETB 1100\.00`.
+   */
+  it("leaves ordinary characters such as hyphens and dots unescaped", () => {
+    expect(escapeMarkdown("ORD-20261031-CEAAD661")).toBe("ORD-20261031-CEAAD661");
+    expect(escapeMarkdown("1100.00")).toBe("1100.00");
+    expect(escapeMarkdown("Addis Ababa")).toBe("Addis Ababa");
+    expect(escapeMarkdown("Moringa Powder (1kg)")).toBe("Moringa Powder (1kg)");
+  });
+
+  it("escapes the characters legacy Markdown does reserve", () => {
+    expect(escapeMarkdown("a_b")).toBe("a\\_b");
+    expect(escapeMarkdown("a*b")).toBe("a\\*b");
+    expect(escapeMarkdown("a`b")).toBe("a\\`b");
+    expect(escapeMarkdown("a[b")).toBe("a\\[b");
+  });
+
+  it("escapes a literal backslash so it cannot swallow the next character", () => {
+    expect(escapeMarkdown("a\\b")).toBe("a\\\\b");
+  });
+
+  it("returns an empty string for empty input", () => {
+    expect(escapeMarkdown("")).toBe("");
+    expect(escapeMarkdown(null)).toBe("");
+    expect(escapeMarkdown(undefined)).toBe("");
+  });
+});
+
+describe("escapeCodeSpan", () => {
+  it("does not escape, because escaping inside an entity is not allowed", () => {
+    expect(escapeCodeSpan("ORD-20261031-CEAAD661")).toBe("ORD-20261031-CEAAD661");
+    expect(escapeCodeSpan("ORD_99")).toBe("ORD_99");
+  });
+
+  it("drops a backtick, which would otherwise close the code span early", () => {
+    expect(escapeCodeSpan("ORD`99")).toBe("ORD'99");
+  });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure formatters
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The delivery messages escape Markdown special characters, so an id
-// like ORD-1 is written ORD\-1 in the body. Telegram strips the escape
-// when it renders the message.
+// The delivery messages escape only the characters legacy Markdown
+// reserves, so an id like ORD-1 is written ORD-1 in the body and
+// reaches the driver without a stray backslash.
 describe("formatGroupDeliveryMessage", () => {
   it("formats an order with items into a delivery-group summary", () => {
     const order = {
@@ -100,7 +152,7 @@ describe("formatGroupDeliveryMessage", () => {
     };
     const text = formatGroupDeliveryMessage(order);
     expect(text).toContain("*New Delivery Order*");
-    expect(text).toContain("*Order:* ORD\\-1");
+    expect(text).toContain("*Order:* ORD-1");
     expect(text).toContain("*City:* Addis Ababa");
     expect(text).toContain("*Location:* Bole");
     expect(text).toContain("Moringa");
@@ -130,6 +182,14 @@ describe("formatGroupDeliveryMessage", () => {
     expect(text).toContain("*City:* Addis Ababa");
     expect(text).toContain("*Location:* N/A");
   });
+
+  it("shows the order id without stray backslashes", () => {
+    // The id reaches the driver exactly as it is stored. A backslash here
+    // is what made every delivery message look corrupted.
+    const text = formatGroupDeliveryMessage({ id: "ORD-20261031-CEAAD661" });
+    expect(text).toContain("*Order:* ORD-20261031-CEAAD661");
+    expect(text).not.toContain("ORD\\-");
+  });
 });
 
 describe("formatPrivateDeliveryMessage", () => {
@@ -147,9 +207,9 @@ describe("formatPrivateDeliveryMessage", () => {
       items: [{ name: "Honey", package_size: "500g", quantity: 1 }],
     });
     expect(text).toContain("*DELIVERY ORDER");
-    expect(text).toContain("*Order ID:* `ORD\\-99`");
-    expect(text).toContain("*Customer:* Yonas T\\.");
-    expect(text).toContain("*Phone:* \\+251911223344");
+    expect(text).toContain("*Order ID:* `ORD-99`");
+    expect(text).toContain("*Customer:* Yonas T.");
+    expect(text).toContain("*Phone:* +251911223344");
     expect(text).toContain("*Address:* Bole, Addis Ababa");
     expect(text).toContain("*Order Type:* Online");
     expect(text).toContain("*Total:* ETB 1750");
@@ -161,6 +221,14 @@ describe("formatPrivateDeliveryMessage", () => {
   it("uses 'None' for missing notes", () => {
     const text = formatPrivateDeliveryMessage({ id: "X" });
     expect(text).toContain("*Notes:* None");
+  });
+
+  it("shows the order id inside the code span without stray backslashes", () => {
+    // Escaping inside a code entity is not allowed by Telegram, so the id
+    // must be inserted verbatim.
+    const text = formatPrivateDeliveryMessage({ id: "ORD-20261031-CEAAD661" });
+    expect(text).toContain("*Order ID:* `ORD-20261031-CEAAD661`");
+    expect(text).not.toContain("ORD\\-");
   });
 });
 

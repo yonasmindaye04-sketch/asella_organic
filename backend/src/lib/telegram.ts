@@ -109,9 +109,38 @@ export async function editMessageText(
 // (fires a callback_query back to your bot) or a url button (opens a link
 // in-app/browser). A button can be one or the other, never both, so this
 // is modeled as a discriminated union rather than one flat interface.
+/**
+ * Escape a value for insertion into a Telegram message.
+ *
+ * Every message in this codebase is sent with `parse_mode: "Markdown"`,
+ * Telegram's LEGACY Markdown, whose reserved characters are only
+ * `_`, `*`, `` ` `` and `[`. Escaping the larger MarkdownV2 set here was
+ * actively harmful: legacy Markdown keeps a backslash that precedes an
+ * ordinary character, so every order id reached the delivery group as
+ * `ORD\-20261031\-CEAAD661` and every total as `ETB 1100\.00`, with the
+ * backslashes visible to the driver.
+ *
+ * The backslash itself is escaped as well, so a literal `\` in a customer
+ * name cannot swallow the character that follows it.
+ */
 export function escapeMarkdown(text: string | null | undefined): string {
   if (!text) return "";
-  return String(text).replace(/([_*[\]()~`>#+\-=|{}.!\\])/g, "\\$1");
+  return String(text).replace(/([_*`\[\\])/g, "\\$1");
+}
+
+/**
+ * Escape a value for use INSIDE a code span (the `...` in `*Order ID:* `ORD-1``).
+ *
+ * Telegram's docs are explicit that escaping is not allowed inside an
+ * entity: a backslash written there is kept verbatim, so `ORD\_99` reached
+ * the driver with the backslash still on screen. Inside a code span the
+ * only character that needs care is the backtick itself, because it would
+ * close the span early.
+ */
+export function escapeCodeSpan(text: string | null | undefined): string {
+  if (!text) return "";
+  // A backtick would terminate the code entity, so it is dropped.
+  return String(text).replace(/`/g, "'");
 }
 
 export type TelegramButton =
@@ -169,7 +198,7 @@ export function formatPrivateDeliveryMessage(order: Record<string, any>): string
         .join("\n")
     : "No items listed";
 
-  const orderId = escapeMarkdown(String(order.id ?? "N/A"));
+  const orderId = escapeCodeSpan(String(order.id ?? "N/A"));
   const customerName = escapeMarkdown(String(order.customer_name ?? "N/A"));
   const phone = escapeMarkdown(String(order.phone ?? "N/A"));
   const location = escapeMarkdown(String(order.location ?? "N/A"));
@@ -387,7 +416,7 @@ export async function sendAdminOrderAlert(
   const text = [
     ` *[ALERT] ${label} — Asella Organic*`,
     `━━━━━━━━━━━━━━━━━━`,
-    ` *Order ID:* \`${order.id ?? "N/A"}\``,
+    ` *Order ID:* \`${escapeCodeSpan(String(order.id ?? "N/A"))}\``,
     ` *Customer:* ${order.customer_name ?? "N/A"}`,
     ` *Phone:* ${order.phone ?? "N/A"}`,
     ` *City / Region:* ${order.city ?? "N/A"}`,
@@ -455,6 +484,41 @@ export async function sendDetailsToAssignedDriver(
 }
 
 /**
+ * The bot's own @username, as Telegram knows it.
+ *
+ * The "Order Assigned" message tells the driver to open a private chat with
+ * the bot to get the customer details. If that handle is wrong, the driver
+ * follows it, reaches a different bot (or no bot at all), and the order
+ * silently never arrives.
+ *
+ * `getMe` is the authoritative source — the token decides which bot this
+ * really is — but it costs a network round trip, so the answer is cached
+ * after the first successful lookup. The env vars remain the fallback for
+ * the case where the API is unreachable.
+ */
+let cachedBotUsername: string | null = null;
+
+async function resolveBotUsername(): Promise<string> {
+  if (cachedBotUsername) return cachedBotUsername;
+
+  const configured =
+    process.env.TELEGRAM_BOT_USERNAME || process.env.TELEGRAM_BOT_NAME || "";
+
+  try {
+    const me = await getBotMe();
+    const username = me?.ok && me?.result?.username ? String(me.result.username) : "";
+    if (username) {
+      cachedBotUsername = username;
+      return username;
+    }
+  } catch {
+    // Network trouble — fall through to the configured value.
+  }
+
+  return configured || "AsellaOrganicBot";
+}
+
+/**
  * Fallback: post full order details as a reply to the original group message
  * when the bot cannot reach the driver via private chat (they haven't started the bot).
  * Always succeeds because the bot is already a member of the delivery group.
@@ -475,7 +539,7 @@ export async function sendDetailsToGroupAsReply(
         .join("\n")
     : "No items listed";
 
-  const botUser = process.env.TELEGRAM_BOT_USERNAME || process.env.TELEGRAM_BOT_NAME || "AsellaOrganicBot";
+  const botUser = await resolveBotUsername();
   const text = [
     `Order Assigned - ${driverDisplayName}`,
     `----------------------------------`,

@@ -20,6 +20,7 @@ import { jest } from "@jest/globals";
 import type { Request, Response } from "express";
 import app from "../../src/app.js";
 import pool from "../../src/config/db.js";
+import { signJwt } from "../../src/config/jwtSecret.js";
 import {
   generalRateLimit,
   orderRateLimit,
@@ -129,4 +130,72 @@ describe("generalRateLimit (direct)", () => {
     await generalRateLimit(req, res, n);
     expect(n).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("generalRateLimit — per-user keying", () => {
+  /**
+   * `generalRateLimit` is mounted before the routers in app.ts, so it runs
+   * before `authenticate` and cannot read `req.user`. It therefore verifies
+   * the access token itself and counts the budget per signed-in staff
+   * member, so one person's activity on a shared office connection no
+   * longer spends everybody else's budget.
+   */
+  function makeAuthedReq(token: string, ip = "203.0.113.7"): Request {
+    return {
+      headers: { authorization: `Bearer ${token}` },
+      cookies: {},
+      socket: { remoteAddress: ip },
+    } as any;
+  }
+
+  function userToken(id: string): string {
+    return signJwt({
+      id,
+      username: "rl_keying",
+      role: "admin",
+      jti: `rl-keying-${id}-${Date.now()}`,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+  }
+
+  it("counts two different users from the same IP separately", async () => {
+    // Two staff members behind one shared office connection. Each gets
+    // their own bucket, so neither exhausts the other's.
+    const tokenA = userToken("11111111-1111-4111-8111-111111111111");
+    const tokenB = userToken("22222222-2222-4222-8222-222222222222");
+
+    // Hammer user A's bucket on its own IP until it is exhausted.
+    let aBlocked = false;
+    for (let i = 0; i < 620; i++) {
+      const req = makeAuthedReq(tokenA, "198.51.100.10");
+      const res = makeRes();
+      const n = jest.fn() as any;
+      await generalRateLimit(req, res, n);
+      if ((res as any).status.mock.calls[0]?.[0] === 429) { aBlocked = true; break; }
+    }
+    expect(aBlocked).toBe(true);
+
+    // User B shares the same IP but has their own budget, so they are
+    // still served.
+    const reqB = makeAuthedReq(tokenB, "198.51.100.10");
+    const resB = makeRes();
+    const nB = jest.fn() as any;
+    await generalRateLimit(reqB, resB, nB);
+    expect((resB as any).status.mock.calls[0]?.[0]).not.toBe(429);
+    expect(nB).toHaveBeenCalledTimes(1);
+  }, 120_000);
+
+  it("still counts unauthenticated requests on the IP", async () => {
+    // No token: the request falls back to the IP key, so a shared address
+    // is still capped for anonymous traffic.
+    let saw429 = false;
+    for (let i = 0; i < 620; i++) {
+      const req = makeReq();
+      const res = makeRes();
+      const n = jest.fn() as any;
+      await generalRateLimit(req, res, n);
+      if ((res as any).status.mock.calls[0]?.[0] === 429) { saw429 = true; break; }
+    }
+    expect(saw429).toBe(true);
+  }, 120_000);
 });

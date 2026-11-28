@@ -103,7 +103,26 @@ async function request<T>(
     options.body = isFormData ? (body as FormData) : JSON.stringify(body);
   }
 
-  const res = await fetch(`${BASE_URL}${path}`, options);
+  // A `fetch` that never reaches the server rejects with a bare
+  // `TypeError`. The browser's own wording is unhelpful and inconsistent:
+  // Safari says "Load failed", Chrome says "Failed to fetch", Firefox says
+  // "NetworkError when attempting to fetch resource". Every caller was
+  // surfacing that raw string to staff, which reads like an application
+  // fault rather than "the connection dropped".
+  //
+  // Normalise it to one actionable message and keep the original as the
+  // cause, so the underlying browser text is still available in the console.
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}${path}`, options);
+  } catch (err) {
+    const cause = err instanceof Error ? err.message : String(err);
+    console.warn(`[api] Network failure for ${method} ${path}:`, cause);
+    throw new Error(
+      "Could not reach the server. Check your internet connection and try again.",
+      { cause: err },
+    );
+  }
 
   // Silent token refresh on 401 (skip for login/refresh endpoints to avoid redirect loops)
   const isAuthEndpoint = path.includes("/api/auth/login") || path.includes("/api/auth/refresh");

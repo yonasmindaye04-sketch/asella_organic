@@ -3,7 +3,7 @@
  * Tests source filter labels and badge rendering
  */
 
-import { screen, waitFor, fireEvent, renderWithProviders } from "../utils/renderWithProviders";
+import { screen, waitFor, fireEvent, renderWithProviders, within } from "../utils/renderWithProviders";
 import { vi, describe, it, expect, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import OrderTracking from "../../src/pages/OrderTracking";
@@ -31,6 +31,48 @@ function renderOrderTracking() {
       <OrderTracking />
     </MemoryRouter>
   );
+}
+
+/**
+ * Read one counter from the stats bar.
+ *
+ * The bar and the sidebar both render bare numbers, so an unscoped
+ * getByText("4") matches two elements and the assertion fails on which
+ * one it happens to pick. Scoping to the stat cell that owns the label
+ * makes the assertion specific.
+ */
+function statCount(label: string): HTMLElement {
+  // Scope to the stats bar: "Pending" also appears in the status filter
+  // dropdown and as a badge on each order row.
+  const labelEl = within(statsBar()).getByText(label);
+  const cell = labelEl.parentElement;
+  if (!cell) throw new Error(`No stat cell found for "${label}"`);
+  const value = Array.from(cell.children).find(
+    (child) => child instanceof HTMLElement && child.classList.contains("text-[23px]"),
+  );
+  if (!value) throw new Error(`No stat value found for "${label}"`);
+  return value as HTMLElement;
+}
+
+/** The stats bar container (holds one counter cell per order status). */
+function statsBar(): HTMLElement {
+  const cell = screen.getByText("All Orders").closest("div.flex-1");
+  const bar = cell?.parentElement;
+  if (!bar) throw new Error("Stats bar not found");
+  return bar as HTMLElement;
+}
+
+/**
+ * Calls that asked for the order book.
+ *
+ * The dashboard chrome (the sidebar's Pending badge) also calls
+ * /api/orders, so these assertions look at the paged order-book URLs
+ * that OrderTracking itself issues.
+ */
+function orderListCalls(): string[] {
+  return mockApi.get.mock.calls
+    .map((call: unknown[]) => String(call[0]))
+    .filter((url: string) => url.includes("/api/orders?page="));
 }
 
 describe("OrderTracking — source filter & badges", () => {
@@ -124,20 +166,11 @@ describe("OrderTracking — source filter & badges", () => {
   it("status counter bar shows correct totals", async () => {
     renderOrderTracking();
     await waitFor(() => {
-      expect(screen.getByText("Abebe G")).toBeInTheDocument();
+      // 4 total orders
+      expect(statCount("All Orders")).toHaveTextContent("4");
+      // 2 Pending (ORD-001 and ORD-004)
+      expect(statCount("Pending")).toHaveTextContent("2");
     });
-
-    // The stat bar renders each label with its value as the next sibling.
-    // Reading the value that way keeps the assertion on the counter bar:
-    // a plain getByText("4") also matches the sidebar's pending badge,
-    // which shows the same number.
-    const statValue = (label: string) =>
-      screen.getByText(label, { selector: "div" }).nextElementSibling;
-
-    // 4 total orders
-    expect(statValue("All Orders")).toHaveTextContent(/^4$/);
-    // 2 Pending (ORD-001 and ORD-004)
-    expect(statValue("Pending")).toHaveTextContent(/^2$/);
   });
 
   it("shows error message on API failure", async () => {
@@ -145,6 +178,57 @@ describe("OrderTracking — source filter & badges", () => {
     renderOrderTracking();
     await waitFor(() => {
       expect(screen.getByText(/Network error/i)).toBeInTheDocument();
+    });
+  });
+});
+
+describe("OrderTracking — order loading", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.get.mockResolvedValue({
+      success: true,
+      data: MOCK_ORDERS,
+      meta: { pages: 1, total: MOCK_ORDERS.length, page: 1, limit: 2000 },
+    });
+  });
+
+  it("loads the order book with a single request instead of one per page", async () => {
+    renderOrderTracking();
+    await waitFor(() => expect(screen.getByText("Abebe G")).toBeInTheDocument());
+
+    // The whole order book is fetched in one call. The old implementation
+    // fanned out one request per 100 rows, so a large order book meant a
+    // burst of cross-origin requests every time the page was opened.
+    const orderCalls = orderListCalls();
+    expect(orderCalls).toHaveLength(1);
+    expect(orderCalls[0]).toContain("limit=2000");
+  });
+
+  it("keeps the orders that loaded when one page fails", async () => {
+    // Two pages: the first succeeds, the second rejects the way a dropped
+    // connection does. The orders from the first page must still be shown
+    // instead of the whole table being replaced by an error.
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("page=2")) {
+        return Promise.reject(new Error("Could not reach the server. Check your internet connection and try again."));
+      }
+      return Promise.resolve({
+        success: true,
+        data: MOCK_ORDERS,
+        meta: { pages: 2, total: 5, page: 1, limit: 2000 },
+      });
+    });
+
+    renderOrderTracking();
+
+    await waitFor(() => {
+      expect(screen.getByText("Abebe G")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Tigist A")).toBeInTheDocument();
+
+    // The failure is reported, but the page is still usable.
+    await waitFor(() => {
+      expect(screen.getByText(/could not be loaded/i)).toBeInTheDocument();
     });
   });
 });
