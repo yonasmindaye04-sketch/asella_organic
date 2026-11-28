@@ -34,6 +34,7 @@ import crypto from "crypto";
 const PASSWORD = ["asella", "catalogue", "test"].join("-");
 
 const GROUP_ID = crypto.randomUUID();
+const GROUP_SLUG = `cat-probe-group-${Date.now()}`;
 let activeProductId: string;
 let archivedProductId: string;
 let employeeToken: string;
@@ -62,11 +63,16 @@ beforeAll(async () => {
 
   // A group to hang the two products off, so the grouped route has
   // something to return.
+  //
+  // slug is NOT NULL with no default, and the local development database
+  // runs in MariaDB's non-strict mode, where omitting it inserts an empty
+  // string instead of failing. MySQL 8 in CI is strict and rejects the
+  // row, so the column is given a value here.
   await pool.query(
-    `INSERT INTO product_groups (id, name, description, active)
-     VALUES (?, ?, 'Catalogue probe group', 1)
+    `INSERT INTO product_groups (id, name, slug, description, active)
+     VALUES (?, ?, ?, 'Catalogue probe group', 1)
      ON DUPLICATE KEY UPDATE name = VALUES(name)`,
-    [GROUP_ID, `Cat Probe Group ${Date.now()}`]
+    [GROUP_ID, `Cat Probe Group ${Date.now()}`, GROUP_SLUG]
   );
 
   activeProductId   = crypto.randomUUID();
