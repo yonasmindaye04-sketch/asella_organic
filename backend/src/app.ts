@@ -19,6 +19,7 @@ import helmet from "helmet";
 import { generalRateLimit } from "./middleware/rateLimit.js";
 import { requestId }        from "./middleware/requestId.js";
 import { idempotencyMiddleware } from "./middleware/idempotency.js";
+import { isBodyParseError, describeBodyParseError } from "./middleware/uploadError.js";
 import { logger, createLogger } from "./lib/logger.js";
 import compression from "compression";
 import imageRoutes from "./routes/images.js";
@@ -410,6 +411,20 @@ app.use((_req: Request, res: Response) => {
 // ── 13. Global error handler ──────────────────────────────────────────────────
 app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
   const log = createLogger(req);
+
+  // A body that is too large or malformed is refused by the parser before
+  // it reaches a route handler. That is a client mistake, not a server
+  // fault, so it is answered with 413 or 400 — not the 500 the default
+  // handler would give it.
+  if (isBodyParseError(err)) {
+    const { status, message } = describeBodyParseError(err);
+    log.warn(`Rejected body on ${req.method} ${req.path}: ${message}`);
+    if (!res.headersSent) {
+      res.status(status).json({ success: false, error: message });
+    }
+    return;
+  }
+
   log.error(`Unhandled error on ${req.method} ${req.path}`, err);
   if (!res.headersSent) {
     res.status(500).json({
