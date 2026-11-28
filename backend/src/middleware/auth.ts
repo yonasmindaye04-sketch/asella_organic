@@ -106,18 +106,17 @@ export function extractAccessToken(req: Request): string | undefined {
  *
  * Populates req.user on success.
  */
-export async function authenticate(
-  req:  Request,
-  res:  Response,
-  next: NextFunction
-): Promise<void> {
-  const token = extractAccessToken(req);
+type SessionResolution =
+  | { ok: true; payload: TokenPayload }
+  | { ok: false; status: number; error: string };
 
-  if (!token) {
-    res.status(401).json({ success: false, error: "Unauthorized: no token" });
-    return;
-  }
-
+/**
+ * Turns a bearer token into a session.
+ *
+ * Shared by authenticate() and authenticateOptional() so the two cannot
+ * drift apart — a token that is valid for one is valid for the other.
+ */
+async function resolveSession(token: string): Promise<SessionResolution> {
   let payload: TokenPayload;
   try {
     payload = verifyToken(token);
@@ -126,8 +125,7 @@ export async function authenticate(
       err.name === "TokenExpiredError"
         ? "Session expired. Please log in again."
         : "Invalid token.";
-    res.status(401).json({ success: false, error: message });
-    return;
+    return { ok: false, status: 401, error: message };
   }
 
   // Check session blocklist (revoked on logout)
@@ -140,8 +138,7 @@ export async function authenticate(
     ) as [any[], any];
 
     if (rows.length > 0) {
-      res.status(401).json({ success: false, error: "Session has been revoked." });
-      return;
+      return { ok: false, status: 401, error: "Session has been revoked." };
     }
   } catch {
     // If table doesn't exist yet, proceed — non-blocking
@@ -170,8 +167,7 @@ export async function authenticate(
     }
 
     if (!status.exists || !status.active) {
-      res.status(401).json({ success: false, error: "Account is inactive or has been disabled." });
-      return;
+      return { ok: false, status: 401, error: "Account is inactive or has been disabled." };
     }
 
     // Keep payload role synchronized in memory if role changed in DB
@@ -182,7 +178,65 @@ export async function authenticate(
     console.error("[authenticate] Error verifying user status:", err);
   }
 
-  req.user = payload;
+  return { ok: true, payload };
+}
+
+export async function authenticate(
+  req:  Request,
+  res:  Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractAccessToken(req);
+
+  if (!token) {
+    res.status(401).json({ success: false, error: "Unauthorized: no token" });
+    return;
+  }
+
+  const session = await resolveSession(token);
+  if (!session.ok) {
+    res.status(session.status).json({ success: false, error: session.error });
+    return;
+  }
+
+  req.user = session.payload;
+  next();
+}
+
+/**
+ * Optional authentication — populates req.user when the caller presents a
+ * usable token and leaves it unset otherwise.
+ *
+ * For routes that are public but answer differently to staff: the public
+ * catalogue returns the exact stock only to an authenticated member of
+ * staff, for instance. A missing token is not an error on such a route.
+ *
+ * A token that cannot be used is also not an error here. On a public
+ * route it only means "treat this caller as anonymous" — a stale cookie
+ * in a customer's browser must not take the shop down. The routes that
+ * require a session keep using authenticate(), which still answers 401.
+ */
+export async function authenticateOptional(
+  req:  Request,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractAccessToken(req);
+
+  if (!token) {
+    next();
+    return;
+  }
+
+  try {
+    const session = await resolveSession(token);
+    if (session.ok) {
+      req.user = session.payload;
+    }
+  } catch {
+    // An unusable token on a public route means "anonymous", nothing more.
+  }
+
   next();
 }
 

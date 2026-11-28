@@ -10,12 +10,12 @@
  *   All existing MySQL logic, transactions, and Zod validation unchanged.
  */
 
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import crypto from "crypto";
 import { z }  from "zod";
 import type { PoolConnection } from "mysql2/promise";
 import pool   from "../config/db.js";
-import { authenticate, authorise } from "../middleware/auth.js";
+import { authenticate, authenticateOptional, authorise } from "../middleware/auth.js";
 import { require2FA }   from "../middleware/2fa.js";
 import { validate }     from "../middleware/validate.js";
 import {
@@ -67,17 +67,119 @@ async function loadGroupMeta(conn: Queryable, groupId: string) {
 const router = Router();
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Public catalogue — what a caller may see
+//
+// The catalogue itself is public, but two things inside it are not:
+//
+//   * the archived products. `?active=false` used to be an open door onto
+//     every product the shop has retired, with no authorisation check at
+//     all — the parameter went straight into the WHERE clause.
+//
+//   * the exact stock. The quantity on hand is a business number; it
+//     belongs to the staff, and a public catalogue only needs to say
+//     whether an item can be bought right now.
+//
+// A caller who presents a staff session sees the full picture. Everyone
+// else sees the active products and a boolean.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The roles that may see the archived catalogue. This is the same set
+ * /api/products/low-stock is open to: the people who work with the
+ * products day to day. The full catalogue, archived included, is on
+ * /api/products/admin-catalog for admin and manager.
+ */
+const ARCHIVE_ROLES = ["admin", "manager", "employee", "tech_support"];
+
+/** Any signed-in member of staff. */
+function isStaff(req: Request): boolean {
+  return Boolean(req.user?.id);
+}
+
+/** A member of staff whose role may see the archived catalogue. */
+function maySeeArchived(req: Request): boolean {
+  const role = req.user?.role;
+  return Boolean(role) && ARCHIVE_ROLES.includes(role as string);
+}
+
+/**
+ * The catalogue row as a caller may see it.
+ *
+ * Everybody gets `in_stock` — the answer to "can this be bought right
+ * now". Only staff get `inventory_quantity`, the exact number, which is
+ * a business figure rather than a shopping detail.
+ */
+function toCatalogueProduct(
+  row: Record<string, unknown>,
+  staffView: boolean
+): Record<string, unknown> {
+  const { inventory_quantity, ...rest } = row;
+  const shaped: Record<string, unknown> = {
+    ...rest,
+    in_stock: Number(inventory_quantity ?? 0) > 0,
+  };
+  if (staffView) {
+    shaped.inventory_quantity = inventory_quantity;
+  }
+  return shaped;
+}
+
+/**
+ * The catalogue is cached for anonymous callers only.
+ *
+ * apiCache keys on the URL and the same URL is served to everybody, so a
+ * staff answer must never be written into that cache — it would be
+ * handed to the next anonymous caller. A staff answer is one indexed
+ * query; it does not need the cache.
+ */
+const cacheForAnonymous = (req: Request, res: Response, next: NextFunction): void => {
+  if (req.user) {
+    next();
+    return;
+  }
+  apiCache(req, res, next);
+};
+
+/**
+ * The archived catalogue is staff-only.
+ *
+ * The check runs before the cache so that the refusal is never stored as
+ * a cached answer, and so that the query never reaches the database for
+ * a caller who has no business asking.
+ */
+const requireArchivedAccess = (req: Request, res: Response, next: NextFunction): void => {
+  const active = (req.query as Record<string, string | undefined>).active;
+  if (active !== "false") {
+    next();
+    return;
+  }
+  if (!maySeeArchived(req)) {
+    res.status(401).json({
+      success: false,
+      error: "Unauthorized: the archived catalogue requires a staff account",
+    });
+    return;
+  }
+  next();
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/products  — paginated list (public)
 // Query params: ?page=1 ?limit=20 ?search=moringa ?tag=bestseller ?active=true
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/", apiCache, async (req: Request, res: Response): Promise<void> => {
+router.get(
+  "/",
+  authenticateOptional,
+  requireArchivedAccess,
+  cacheForAnonymous,
+  async (req: Request, res: Response): Promise<void> => {
   const log = createLogger(req);
   try {
     const {
       search, tag,
       page  = "1",
       limit = "20",
-      active,             // if omitted → only active products (public default)
+      active,             // "false" → the archived catalogue (staff only)
     } = req.query as Record<string, string>;
 
     const pageNum  = Math.max(1, parseInt(page, 10));
@@ -87,10 +189,11 @@ router.get("/", apiCache, async (req: Request, res: Response): Promise<void> => 
     const conditions: string[] = [];
     const params:     unknown[] = [];
 
-    // Admins can pass ?active=false to see archived products; public default = active only
-    if (active !== undefined) {
-      conditions.push("p.active = ?");
-      params.push(active === "true");
+    // The archived catalogue is guarded by requireArchivedAccess above.
+    // Any other value of ?active means the public one: a typo must not
+    // become a way to enumerate the products the shop has retired.
+    if (active === "false") {
+      conditions.push("p.active = false");
     } else {
       conditions.push("p.active = true");
     }
@@ -139,31 +242,39 @@ router.get("/", apiCache, async (req: Request, res: Response): Promise<void> => 
 
     log.info("Products listed", { pageNum, limitNum, total, search, tag, sort: req.query.sort });
 
-    res.json({
-      success: true,
-      data:    rows,
-      meta:    { total, page: pageNum, limit: limitNum, pages: Math.ceil(total / limitNum) },
-    });
-  } catch (err) {
-    log.error("Failed to list products", err);
-    res.status(500).json({ success: false, error: "Internal server error" });
+      res.json({
+        success: true,
+        data:    rows.map((row) => toCatalogueProduct(row, isStaff(req))),
+        meta:    { total, page: pageNum, limit: limitNum, pages: Math.ceil(total / limitNum) },
+      });
+    } catch (err) {
+      log.error("Failed to list products", err);
+      res.status(500).json({ success: false, error: "Internal server error" });
+    }
   }
-});
+);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/products/grouped  — Returns variants grouped by product group
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/grouped", apiCache, async (req: Request, res: Response): Promise<void> => {
+router.get(
+  "/grouped",
+  authenticateOptional,
+  requireArchivedAccess,
+  cacheForAnonymous,
+  async (req: Request, res: Response): Promise<void> => {
   const log = createLogger(req);
   try {
     const { search, tag, active } = req.query as Record<string, string>;
 
+    const staffView = isStaff(req);
     const conditions: string[] = [];
     const params: unknown[] = [];
 
-    if (active !== undefined) {
-      conditions.push("p.active = ?");
-      params.push(active === "true");
+    // Same rule as the flat catalogue: the archived one is guarded by
+    // requireArchivedAccess above.
+    if (active === "false") {
+      conditions.push("p.active = false");
     } else {
       conditions.push("p.active = true");
     }
@@ -234,7 +345,12 @@ router.get("/grouped", apiCache, async (req: Request, res: Response): Promise<vo
         package_size: row.package_size || "Standard",
         price: row.price,
 
-        inventory_quantity: row.inventory_quantity,
+        // The exact quantity is staff information. Everyone else gets the
+        // same product row with a boolean instead of the number.
+        ...toCatalogueProduct(
+          { inventory_quantity: row.inventory_quantity },
+          staffView
+        ),
         featured: Boolean(row.featured),
         active: Boolean(row.active),
       });
@@ -244,15 +360,16 @@ router.get("/grouped", apiCache, async (req: Request, res: Response): Promise<vo
 
     log.info("Grouped products listed", { totalGroups: groupedData.length, search, tag });
 
-    res.json({
-      success: true,
-      data: groupedData
-    });
-  } catch (err) {
-    log.error("Failed to list grouped products", err);
-    res.status(500).json({ success: false, error: "Internal server error" });
+      res.json({
+        success: true,
+        data: groupedData,
+      });
+    } catch (err) {
+      log.error("Failed to list grouped products", err);
+      res.status(500).json({ success: false, error: "Internal server error" });
+    }
   }
-});
+);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/products/low-stock  — paginated (authenticated)
@@ -427,7 +544,7 @@ router.get(
   }
 );
 
-router.get("/:id", async (req: Request, res: Response): Promise<void> => {
+router.get("/:id", authenticateOptional, async (req: Request, res: Response): Promise<void> => {
   const log = createLogger(req);
   try {
     const [rows] = await pool.query(
@@ -444,7 +561,12 @@ router.get("/:id", async (req: Request, res: Response): Promise<void> => {
       res.status(404).json({ success: false, error: "Product not found" });
       return;
     }
-    res.json({ success: true, data: rows[0] });
+    // The single product route is public too, so it answers with the
+    // same rule: staff get the exact quantity, everyone else a boolean.
+    res.json({
+      success: true,
+      data: toCatalogueProduct(rows[0], isStaff(req)),
+    });
   } catch (err) {
     log.error("Failed to fetch product", err);
     res.status(500).json({ success: false, error: "Internal server error" });
