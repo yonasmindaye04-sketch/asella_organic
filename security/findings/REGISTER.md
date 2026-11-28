@@ -67,19 +67,18 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Thirteen findings have been fixed
-and merged to `main` since the verification run above - ASE-2026-001, -002,
--003, -006, -007, -008, -009, -010, -011, -012, -015, -022 and -024. The
+**Status since that run (2026-11-28).** Seventeen findings have been fixed
+since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
+-009, -010, -011, -012, -013, -014, -015, -016, -022, -024 and -025. The
 pull request each fix landed in, and the regression test that covers it, are
 listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
-credentials that are in the git history and then rewrite it). The
-cataloguing findings ASE-2026-013 and -014, the Mini App error-leak
-ASE-2026-016, the oversell ASE-2026-017, the upload-handling ASE-2026-025 and
-the session-lifecycle findings ASE-2026-018 and -023 are open as well, as
-are the Low findings ASE-2026-020, -021, -026, -027 and -028.
+credentials that are in the git history and then rewrite it). The oversell
+ASE-2026-017, the session-lifecycle findings ASE-2026-018 and -023 and the
+affiliate-login ASE-2026-019 are open as well, as are the Low findings
+ASE-2026-020, -021, -026, -027 and -028.
 
 ---
 
@@ -87,16 +86,12 @@ are the Low findings ASE-2026-020, -021, -026, -027 and -028.
 
 | ID | Severity | Finding | Test | Owner | Target | Status |
 |---|---|---|---|---|---|---|
-| ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | Open |
-| ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | Open |
-| ASE-2026-013 | Medium | The public catalog exposes exact `inventory_quantity` for every product | ASE-BUSL-02 | Engineering | 30 days | Open |
-| ASE-2026-014 | Medium | Archived products are enumerable by anyone via `GET /api/products?active=false` | ASE-BUSL-03 | Engineering | 30 days | Open |
-| ASE-2026-016 | Medium | Twelve Telegram Mini App route handlers return raw `err.message`, which leaks SQL fragments | ASE-SC-05, ASE-ATHN-31 | Engineering | 30 days | Open |
+| ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
+| ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
 | ASE-2026-017 | Medium | Orders are accepted above available stock; stock is only deducted at fulfilment | ASE-BUSL-23 | Engineering | 30 days | Open |
 | ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | ASE-SESS-17 | Engineering | 30 days | Open |
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | ASE-ATHN-01 | Product | 30 days | Open |
 | ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | ASE-SESS-18 | Engineering | 30 days | Open |
-| ASE-2026-025 | Medium | Oversized and malformed uploads return 500 instead of a 4xx, because the multer errors are not mapped | ASE-FILE-08, ASE-FILE-09 | Engineering | 30 days | Open |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | ASE-SC-14 | Engineering | 90 days | Open |
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | ASE-MAN-07 | Engineering | 90 days | Open |
@@ -130,6 +125,10 @@ are the Low findings ASE-2026-020, -021, -026, -027 and -028.
 | ASE-2026-015 | Medium | Public order tracking returns the customer's phone, address, and internal notes | already fixed in `a26dbd7` - verified 2026-11-28 | Verification against `main`: `GET /api/orders/track/:id` returns `maskPhone()`, `coarsenLocation()` and `stripReceiptFromNotes()` output |
 | ASE-2026-022 | Medium | An idempotency replay returns a double-encoded body, so the client receives a JSON string instead of the response object | PR #3 - 2026-11-28 | PR #3 - `backend/tests/integration/idempotency-scope.test.ts` (replay body is parsed back to an object) |
 | ASE-2026-024 | Medium | Login responses omit `Cache-Control: no-store`, so a shared cache may retain them | PR #5 - 2026-11-28 | PR #5 - `backend/tests/integration/auth-cache-control.test.ts` (3 cases) |
+| ASE-2026-013 | Medium | The public catalog exposes exact `inventory_quantity` for every product | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/public-catalog.test.ts` (15 cases) |
+| ASE-2026-014 | Medium | Archived products are enumerable by anyone via `GET /api/products?active=false` | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/public-catalog.test.ts` (15 cases) |
+| ASE-2026-016 | Medium | Twelve Telegram Mini App route handlers return raw `err.message`, which leaks SQL fragments | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
+| ASE-2026-025 | Medium | Oversized and malformed uploads return 500 instead of a 4xx, because the multer errors are not mapped | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
 
 ---
 
@@ -248,6 +247,19 @@ without deploying the new path breaks whichever service is reading the
 credential. Check what the key is actually used for before rotating, so the
 replacement is provisioned with the same scopes.
 
+**Progress 2026-11-28.** The key was confirmed live (OAuth exchange `200`,
+Sheets read `200`) and is used by `backend/src/lib/sheets.ts` with the
+`spreadsheets` scope. It is stored in the JSON file and duplicated in `.env`
+(`GOOGLE_SERVICE_ACCOUNT_JSON` and `GOOGLE_PRIVATE_KEY`), so deleting the file
+alone is not sufficient. Rotation could not be performed from the build
+environment: `gcloud` is absent, there is no ADC, and the IAM API is disabled
+in the project. Runbook: `security/runbooks/ASE-2026-004-gcp-key-rotation.md`;
+helper: `security/scripts/swap-gcp-key.ps1`; verifier:
+`security/scripts/verify-gcp-key.mjs`. Key
+`afd3fbe2eab34944f89c9a9a588d86aeecf69aee` remains active until the
+replacement is deployed and verified. A dangling copy of the key in the local
+git object database was purged.
+
 ---
 
 ### ASE-2026-005 — Credentials in git history
@@ -262,6 +274,17 @@ change a password.
 production and rotate them; then rewrite the history with `git filter-repo`
 or BFG if the repository is private and nobody depends on the commit hashes.
 The history rewrite is disruptive and is a separate decision.
+
+**Progress 2026-11-28.** Four dangling or reflog-held credential objects were
+purged from the local object database: a full `.env` (DB, JWT, refresh-token,
+Telegram, SMTP and Google secrets), an old Apps Script containing a Telegram
+bot token, an env file with DB/refresh/webhook secrets, and a dangling copy of
+the service-account JSON. Reflogs were expired, the object database was
+repacked and pruned, `git fsck` is clean, and all 128 refs are unchanged. No
+history rewrite or force-push was performed. **Still open:** the hardcoded
+admin password in `backend/create-admin-local.js` and the Telegram bot token in
+`report.md` remain in reachable `origin/main` history. Purging those requires a
+history rewrite plus force-push, and both credentials must be rotated first.
 
 **Regression test:** ASE-SC-10 (gitleaks over the full history).
 
@@ -494,7 +517,10 @@ the authentication routes.
 
 ### ASE-2026-025 — Upload size and field errors return 500
 
-**Severity:** Medium · **Status:** Open
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** PR #9 (2026-11-28). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
 
 An upload that exceeds the size limit, or that uses an unexpected multipart
 field name, returns 500. The multer errors (`LIMIT_FILE_SIZE`,
