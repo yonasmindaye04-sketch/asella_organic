@@ -18,6 +18,7 @@ import {
 import type { RootState } from '../store';
 import { useGroupedProducts, type GroupedProduct, type Variant } from '../hooks/useProducts';
 import { api } from '../services/api';
+import { isInStock, stockLevel } from '../utils/stock';
 import DashboardLayout, { useDashboardSidebar } from '../layouts/DashboardLayout';
 import OrderReceipt, { type ReceiptData } from '../components/storefront/OrderReceipt';
 import { COUNTRY_CODES as _CC } from '../constants/countries';
@@ -29,7 +30,12 @@ interface CartItem {
   unitPrice: number;
   quantity: number;
   imageUrl?: string;
-  stockAvailable: number;
+  /**
+   * The exact units on hand, or null when the caller was not given the
+   * number — see frontend/src/utils/stock.ts. null means "not published",
+   * not "none left".
+   */
+  stockAvailable: number | null;
 }
 
 interface CustomerInfo {
@@ -324,7 +330,7 @@ function PosTerminalInner() {
     if (!variant) return;
 
     const price = Number(variant.price) || 0;
-    const stock = Number(variant.inventory_quantity) || 0;
+    const stock = stockLevel(variant);
 
     setCart((prev) => {
       const existingIdx = prev.findIndex(
@@ -701,7 +707,11 @@ function PosTerminalInner() {
                   {filteredProducts.map((group) => {
                     const selectedVariant = getSelectedVariant(group);
                     const price = Number(selectedVariant?.price) || 0;
-                    const stock = Number(selectedVariant?.inventory_quantity) || 0;
+                    // null means the catalogue did not publish the exact
+                    // number, not that there is none. The button is only
+                    // disabled when the item is known to be unavailable.
+                    const stock = stockLevel(selectedVariant);
+                    const sellable = stock === null ? isInStock(selectedVariant) : stock > 0;
                     const groupKey = group.id || group.name;
                     const currentIdx = selectedVariants[groupKey] ?? 0;
                     const inCartCount = getInCartQty(group);
@@ -779,13 +789,13 @@ function PosTerminalInner() {
                             <button
                               type="button"
                               onClick={() => addToCart(group)}
-                              disabled={stock <= 0}
+                              disabled={!sellable}
                               className={`flex-1 h-7 rounded-md flex items-center justify-center transition shadow-2xs ${
-                                stock > 0
+                                sellable
                                   ? 'bg-[#1b4d24] hover:bg-[#143e1c] active:scale-[0.98] text-white cursor-pointer'
                                   : 'bg-gray-300 text-gray-500 cursor-not-allowed'
                               }`}
-                              title={stock > 0 ? `Add ${selectedVariant?.package_size || ''} to order` : 'Out of stock'}
+                              title={sellable ? `Add ${selectedVariant?.package_size || ''} to order` : 'Out of stock'}
                             >
                               <ShoppingCart className="w-3.5 h-3.5 text-white" />
                             </button>

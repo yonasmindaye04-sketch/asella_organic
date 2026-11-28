@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useGroupedProducts } from '../hooks/useProducts';
 import { api } from '../services/api';
+import { isInStock, stockLevel } from '../utils/stock';
 import { COUNTRY_CODES as _CC } from '../constants/countries';
 import DashboardLayout from '../layouts/DashboardLayout';
 
@@ -108,7 +109,7 @@ export default function NewOrderPage() {
       const group = groupedProducts.find(g => g.name === item.name);
       if (!group) return false;
       const variant = group.variants.find(v => v.id === item.product_id);
-      return variant && Number(variant.inventory_quantity) <= 0;
+      return variant && !isInStock(variant);
     });
     if (outOfStockItems.length > 0) {
       setError(
@@ -304,8 +305,8 @@ export default function NewOrderPage() {
                   const selectedGroup = groupedProducts.find(p => p.name === item.name);
                   const availableVariants = selectedGroup ? selectedGroup.variants : [];
                   const selectedVariant = item.product_id ? availableVariants.find(v => v.id === item.product_id) : null;
-                  const isOutOfStock = selectedVariant && Number(selectedVariant.inventory_quantity) <= 0;
-                  const stockQty = selectedVariant ? Number(selectedVariant.inventory_quantity) : null;
+                  const isOutOfStock = selectedVariant && !isInStock(selectedVariant);
+                  const stockQty = selectedVariant ? stockLevel(selectedVariant) : null;
 
                   return (
                     <div key={index} className="border-b border-highland-gold/10 pb-4 last:border-b-0 last:pb-0">

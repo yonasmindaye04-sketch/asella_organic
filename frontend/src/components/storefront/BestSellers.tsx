@@ -5,12 +5,16 @@ import { openOrderModal } from '../../store/slices/uiSlice';
 import { useLanguage } from '../../LanguageContext';
 import { OptimizedImage } from '../ui/OptimizedImage';
 import { resolveProductImage } from '../../utils/image';
+import { isInStock } from '../../utils/stock';
 
 interface Variant {
   id: string;
   package_size: string;
   price: number;
-  inventory_quantity: number;
+  /** Staff only — the public catalogue answers with `in_stock`. */
+  inventory_quantity?: number | null;
+  /** Whether the item can be bought right now. */
+  in_stock?: boolean;
   low_stock_threshold: number;
   active: boolean;
   featured?: boolean;
@@ -41,7 +45,7 @@ const ProductCard: React.FC<{ product: GroupedProduct }> = ({ product }) => {
   const selectedVariant = product.variants[selectedVariantIndex] || product.variants[0];
   
   const productImageUrl = resolveProductImage(product.image_url, product.name);
-  const isOutOfStock = selectedVariant.inventory_quantity <= 0;
+  const isOutOfStock = !isInStock(selectedVariant);
 
   return (
     <div
