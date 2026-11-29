@@ -19,16 +19,18 @@
 --   inventory_movements and letting the ledger and the stock on hand
 --   drift apart.
 --
---   This migration puts the guard back where it is missing and does
---   nothing where it is already there, so it is safe on any database:
---   a fresh install, a production server, or a local copy.
+--   This migration re-creates the guard from its single source of
+--   truth, so the trigger is present with its current definition on
+--   every database - a fresh install, a production server, or a local
+--   copy. It is applied once per database and recorded in
+--   migrations_log like any other migration.
 --
--- Portability:
---   CREATE TRIGGER IF NOT EXISTS is MariaDB-only syntax and CI runs
---   MySQL 8, so the trigger is created through PREPARE/EXECUTE behind
---   an information_schema guard - the same pattern 049 and 065 use. A
---   trigger cannot be created directly inside a stored procedure, which
---   is why the DDL is prepared as text and executed.
+-- Writing the DDL directly, rather than through PREPARE/EXECUTE behind
+-- an information_schema guard, is deliberate: CREATE TRIGGER is not on
+-- the list of statements MySQL 8 permits in a prepared statement, so a
+-- prepared CREATE TRIGGER fails on MySQL 8 (which CI and production
+-- run) while working on MariaDB. The plain DROP/CREATE below is the
+-- same pattern migration 046 uses and behaves identically on both.
 --
 -- Note for operators:
 --   Once this guard is in place, editing stock with raw SQL is refused.
@@ -40,28 +42,19 @@
 --       UPDATE products SET inventory_quantity = 0 WHERE id = '...';
 -- ===================================================================
 
-DROP PROCEDURE IF EXISTS ensure_stock_update_guard;
-DELIMITER //
-CREATE PROCEDURE ensure_stock_update_guard()
+DROP TRIGGER IF EXISTS trg_prevent_direct_stock_update;
+
+DELIMITER $$
+CREATE TRIGGER trg_prevent_direct_stock_update
+BEFORE UPDATE ON products
+FOR EACH ROW
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM information_schema.TRIGGERS
-    WHERE TRIGGER_SCHEMA = DATABASE()
-      AND TRIGGER_NAME = 'trg_prevent_direct_stock_update'
-  ) THEN
-    -- The trigger text is kept on ONE line on purpose. migrate.cjs splits a
-    -- file into statements on lines that end with a semicolon, and it tracks
-    -- BEGIN/END depth from the start of each line. A multi-line trigger body
-    -- would put a stray BEGIN and END into that depth count and make the
-    -- runner swallow the CALL below.
-    SET @create_guard = 'CREATE TRIGGER trg_prevent_direct_stock_update BEFORE UPDATE ON products FOR EACH ROW BEGIN IF COALESCE(@asella_stock_movement, 0) = 0 AND NEW.inventory_quantity <> OLD.inventory_quantity THEN SIGNAL SQLSTATE ''45000'' SET MESSAGE_TEXT = ''Direct inventory_quantity update forbidden. Use recordMovement() instead.''; END IF; END';
-    PREPARE guard_stmt FROM @create_guard;
-    EXECUTE guard_stmt;
-    DEALLOCATE PREPARE guard_stmt;
+  IF COALESCE(@asella_stock_movement, 0) = 0
+     AND NEW.inventory_quantity <> OLD.inventory_quantity THEN
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'Direct inventory_quantity update forbidden. Use recordMovement() instead.';
   END IF;
-END//
+END$$
 DELIMITER ;
-CALL ensure_stock_update_guard();
-DROP PROCEDURE IF EXISTS ensure_stock_update_guard;
 
 INSERT IGNORE INTO migrations_log (filename) VALUES ('066_ensure_stock_update_guard.sql');
