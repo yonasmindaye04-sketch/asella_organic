@@ -609,8 +609,14 @@ async function main() {
 
   // ── Public tracking exposure ─────────────────────────────────────────────
   const trackOrderId = parseJsonBody(baseline).value?.data?.id;
+  // The public tracking endpoint needs the tracking token (ASE-2026-026):
+  // the order id is a database key, not a capability.
+  const trackToken = parseJsonBody(baseline).value?.data?.tracking_token;
   if (trackOrderId) {
-    const track = await client.get(`/api/orders/track/${trackOrderId}`, { origin: false });
+    const track = await client.get(
+      `/api/orders/track/${trackOrderId}${trackToken ? `?token=${encodeURIComponent(trackToken)}` : ""}`,
+      { origin: false },
+    );
     const body = track.json?.data || track.json || {};
     const leakedFields = ["phone", "location", "notes", "customer_name"].filter(
       (field) => field in body && body[field]
@@ -641,9 +647,12 @@ async function main() {
   });
   const smuggle = await createOrder(smuggleBody);
   if (smuggle.status === 201) {
-    const track = await client.get(`/api/orders/track/${parseJsonBody(smuggle).value?.data?.id}`, {
-      origin: false,
-    });
+    const smuggleId = parseJsonBody(smuggle).value?.data?.id;
+    const smuggleToken = parseJsonBody(smuggle).value?.data?.tracking_token;
+    const track = await client.get(
+      `/api/orders/track/${smuggleId}${smuggleToken ? `?token=${encodeURIComponent(smuggleToken)}` : ""}`,
+      { origin: false },
+    );
     const notes = track.json?.data?.notes || "";
     if (String(notes).includes("receipt:")) {
       suite.fail(
