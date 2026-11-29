@@ -58,6 +58,16 @@ jobs:
       - name: Install workspace dependencies
         run: npm ci
 
+      # The AES-256 key that encrypts the two-factor seeds at rest
+      # (ASE-2026-020). It is derived per run rather than committed: a
+      # key in the repository would be a key in the repository, and the
+      # CI database starts empty every time, so a fixed value would buy
+      # nothing anyway.
+      - name: Derive the test two-factor encryption key
+        run: |
+          key=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")
+          echo "TWO_FA_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+
       - name: TypeScript type check
         run: npm run typecheck --workspace=backend
 
