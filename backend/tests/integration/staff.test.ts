@@ -9,6 +9,7 @@ import pool from "../../src/config/db.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { generateSync, generateSecret } from "otplib";
+import { decryptSecret } from "../../src/lib/secretBox.js";
 
 let adminToken: string;
 let employeeToken: string;
@@ -467,7 +468,11 @@ describe("POST /api/staff/2fa/verify", () => {
       `SELECT two_factor_secret FROM staff_users WHERE id = ?`,
       [employeeId]
     ) as [any[], any];
-    const empSecret = rows[0]?.two_factor_secret;
+    // The stored seed is encrypted at rest (ASE-2026-020), so it has to
+    // be read back before it can be turned into a code.
+    const empSecret = rows[0]?.two_factor_secret
+      ? decryptSecret(String(rows[0].two_factor_secret))
+      : null;
     if (!empSecret) return; // 2FA setup wasn't called yet
 
     const validToken = generateSync({ secret: empSecret });
