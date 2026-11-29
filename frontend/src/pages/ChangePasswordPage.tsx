@@ -57,7 +57,14 @@ const ChangePasswordPage: React.FC = () => {
         new_password: passwords.new
       });
       if (res.success) {
-        setMessage({ type: 'success', text: 'Password changed successfully.' });
+        // Changing the password ends every session of this account,
+        // including this one. The server hands this device a fresh
+        // session in the same response, so it stays signed in here and
+        // is signed out everywhere else.
+        setMessage({
+          type: 'success',
+          text: 'Password changed successfully. All other sessions have been signed out.',
+        });
         setPasswords({ current: '', new: '', confirm: '' });
       } else {
         setMessage({ type: 'error', text: res.error || 'Failed to change password.' });

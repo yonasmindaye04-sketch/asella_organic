@@ -26,7 +26,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import type { RowDataPacket } from "mysql2/promise";
 import crypto from "crypto";
 import pool from "../config/db.js";
-import { authenticate } from "../middleware/auth.js";
+import { authenticate, revokeUserSessions } from "../middleware/auth.js";
 import { affiliateOnly, requireAffiliate } from "../middleware/affiliateAuth.js";
 import { generalRateLimit } from "../middleware/rateLimit.js";
 import { buildAffiliateReport } from "../lib/affiliateReport.js";
@@ -344,8 +344,12 @@ router.post("/me/change-password", generalRateLimit, async (req, res) => {
     [await bcrypt.hash(new_password, 10), affiliate.userId]
   );
 
-  // Invalidate other sessions for this account.
-  await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [affiliate.userId]);
+  // Invalidate every session of this account — the access tokens that
+  // were already handed out as well as the refresh tokens
+  // (ASE-2026-018). The portal tells the affiliate to sign in again,
+  // which is exactly what happens: the session they were holding is
+  // gone too.
+  await revokeUserSessions(affiliate.userId);
 
   await pool.query(
     `INSERT INTO audit_log (table_name, record_id, actor, action, new_values)
