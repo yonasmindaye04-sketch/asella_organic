@@ -2237,7 +2237,10 @@ export async function executeMockQuery(
 
   // ── 3. Products & Stock ───────────────────────────────────────────────────
   if (sqlLower.includes("from products")) {
-    let list = [...store.products];
+    let list = [...store.products].map((p) => ({
+      ...p,
+      reserved_quantity: Number(p.reserved_quantity ?? 0),
+    }));
 
     if (sqlLower.includes("active = true") || (sqlLower.includes("active = ?") && params[0] === true)) {
       list = list.filter((p) => Boolean(p.active));
@@ -2355,6 +2358,7 @@ export async function executeMockQuery(
       featured: params[7] ? 1 : 0,
       tag: params[8] || "Herbs",
       inventory_quantity: Number(params[9] ?? 50),
+      reserved_quantity: 0,
       low_stock_threshold: Number(params[10] ?? 10),
       active: 1,
       created_at: daysAgo(0),
@@ -2365,6 +2369,35 @@ export async function executeMockQuery(
   }
 
   if (sqlLower.includes("update products")) {
+    // Stock reservation (ASE-2026-017): the hold is taken with one
+    // conditional UPDATE, and the condition and the increment are the
+    // same statement.
+    if (sqlLower.includes("reserved_quantity = reserved_quantity +")) {
+      const quantity = Number(params[0] ?? 0);
+      const productId = params[1];
+      const prod = store.products.find((p) => p.id === productId);
+      const available = prod
+        ? Number(prod.inventory_quantity ?? 0) - Number(prod.reserved_quantity ?? 0)
+        : 0;
+      if (prod && quantity > 0 && available >= quantity) {
+        prod.reserved_quantity = Number(prod.reserved_quantity ?? 0) + quantity;
+        prod.updated_at = daysAgo(0);
+        return [{ affectedRows: 1 }, []];
+      }
+      return [{ affectedRows: 0 }, []];
+    }
+    // The hold is given back.
+    if (sqlLower.includes("reserved_quantity = greatest(")) {
+      const quantity = Number(params[0] ?? 0);
+      const productId = params[1];
+      const prod = store.products.find((p) => p.id === productId);
+      if (prod) {
+        prod.reserved_quantity = Math.max(Number(prod.reserved_quantity ?? 0) - quantity, 0);
+        prod.updated_at = daysAgo(0);
+      }
+      return [{ affectedRows: prod ? 1 : 0 }, []];
+    }
+
     const id = params[params.length - 1];
     const prod = store.products.find((p) => p.id === id);
     if (prod) {

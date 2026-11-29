@@ -67,17 +67,17 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Nineteen findings have been fixed
+**Status since that run (2026-11-28).** Twenty findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
--009, -010, -011, -012, -013, -014, -015, -016, -018, -022, -023, -024 and
--025. The pull request each fix landed in, and the regression test that covers
-it, are listed in the "Fixed" table below.
+-009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -022, -023, -024
+and -025. The pull request each fix landed in, and the regression test that
+covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
-credentials that are in the git history and then rewrite it). The oversell
-ASE-2026-017 and the affiliate-login ASE-2026-019 are open as well, as are
-the Low findings ASE-2026-020, -021, -026, -027 and -028.
+credentials that are in the git history and then rewrite it). The
+affiliate-login ASE-2026-019 is open as well, as are the Low findings
+ASE-2026-020, -021, -026, -027 and -028.
 
 ---
 
@@ -87,7 +87,6 @@ the Low findings ASE-2026-020, -021, -026, -027 and -028.
 |---|---|---|---|---|---|---|
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
-| ASE-2026-017 | Medium | Orders are accepted above available stock; stock is only deducted at fulfilment | ASE-BUSL-23 | Engineering | 30 days | Open |
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | ASE-ATHN-01 | Product | 30 days | Open |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | ASE-SC-14 | Engineering | 90 days | Open |
@@ -126,6 +125,7 @@ the Low findings ASE-2026-020, -021, -026, -027 and -028.
 | ASE-2026-014 | Medium | Archived products are enumerable by anyone via `GET /api/products?active=false` | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/public-catalog.test.ts` (15 cases) |
 | ASE-2026-016 | Medium | Twelve Telegram Mini App route handlers return raw `err.message`, which leaks SQL fragments | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
 | ASE-2026-025 | Medium | Oversized and malformed uploads return 500 instead of a 4xx, because the multer errors are not mapped | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
+| ASE-2026-017 | Medium | Orders are accepted above available stock; stock is only deducted at fulfilment | PR #11 - 2026-11-29 | PR #11 - `backend/tests/integration/stock-reservation.test.ts` (7 cases) |
 | ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 | ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 
@@ -377,6 +377,42 @@ check runs several rounds before reporting.
 running the handler, and treat a conflict as "already in flight".
 
 **Regression test:** ASE-BUSL-19.
+
+---
+
+### ASE-2026-017 — Orders are accepted above the available stock
+
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** PR #11 (2026-11-29). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
+
+The stock was only checked when an order was marked "Delivered". Until then
+the stock on hand was free for everybody: two orders for the same last units
+were both accepted, the shop window said the product was in stock, and the
+second order failed at fulfilment — long after the customer had paid for it.
+A product with `inventory_quantity = 0` was "in stock" for the ordering
+endpoint and out of stock for the shop window at the same time.
+
+**Impact:** the order book could promise more than the business had, and the
+customer found out at the door.
+
+**Fix:** the stock is held when the order is accepted and taken when it is
+fulfilled. `products.reserved_quantity` is the total of the holds, so the
+stock a new order may claim is `inventory_quantity - reserved_quantity`. The
+hold is taken with one conditional UPDATE — the condition and the increment
+are the same statement — so two orders that race for the same last units
+cannot both win.
+
+**Rollout note.** This is a behaviour change: from this deploy, an order for
+more than the available stock is refused when it is placed, with the numbers
+in the answer. Staff who need to sell beyond the current stock must adjust
+the stock first (`POST /api/stock/adjust`) — the fulfilment-time check has
+always refused such an order, and now it happens at the counter instead of
+at the door. The catalogue's `in_stock` flag follows the available stock, so
+the shop window and the ordering endpoint finally agree.
+
+**Regression test:** ASE-BUSL-23.
 
 ---
 
