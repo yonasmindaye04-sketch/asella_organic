@@ -38,6 +38,8 @@ interface ApiResponse<T = unknown> {
   success: boolean;
   data?: T;
   error?: string;
+  /** A machine-readable reason, when the server gives one. */
+  code?: string;
   details?: Record<string, string[]>;
   meta?: {
     total: number;
@@ -156,7 +158,10 @@ async function request<T>(
   }
 
   // Silent token refresh on 401 (skip for login/refresh endpoints to avoid redirect loops)
-  const isAuthEndpoint = path.includes("/api/auth/login") || path.includes("/api/auth/refresh");
+  const isAuthEndpoint =
+    path.includes("/api/auth/login") ||
+    path.includes("/api/auth/refresh") ||
+    path.includes("/api/affiliate/login");
   
   if (res.status === 401 && retry && !isAuthEndpoint) {
     // Deduplicate concurrent refresh attempts
@@ -233,9 +238,27 @@ export interface StaffProfile {
 export const auth = {
   /**
    * Log in. On success the backend sets HttpOnly cookies and returns tokens.
+   *
+   * An affiliate account has its own door (ASE-2026-019): the staff
+   * login refuses affiliate accounts and says so when the password was
+   * right, and the affiliate portal signs them in instead. The user
+   * only types one name and one password either way.
    */
   login: async (username: string, password: string) => {
-    const res = await api.post<{ token: string; refreshToken: string; user: StaffProfile }>("/api/auth/login", { username, password });
+    const credentials = { username, password };
+
+    let res = await api.post<{ token: string; refreshToken: string; user: StaffProfile }>(
+      "/api/auth/login",
+      credentials,
+    );
+
+    if (!res.success && res.code === "AFFILIATE_ACCOUNT") {
+      res = await api.post<{ token: string; refreshToken: string; user: StaffProfile }>(
+        "/api/affiliate/login",
+        credentials,
+      );
+    }
+
     if (res.success && res.data) {
       if (res.data.token) sessionStorage.setItem(ACCESS_TOKEN_KEY, res.data.token);
       if (res.data.refreshToken) sessionStorage.setItem(REFRESH_TOKEN_KEY, res.data.refreshToken);

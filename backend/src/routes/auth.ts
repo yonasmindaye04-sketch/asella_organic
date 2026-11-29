@@ -18,7 +18,7 @@ import { Router, Request, Response, CookieOptions } from "express";
 import bcrypt   from "bcryptjs";
 import crypto   from "crypto";
 import pool     from "../config/db.js";
-import { authenticate, issueTokens, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
+import { authenticate, issueSessionTokens, issueTokens, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
 import { loginRateLimit } from "../middleware/rateLimit.js";
 import { validate }       from "../middleware/validate.js";
 import {
@@ -82,7 +82,7 @@ function hashRefreshToken(token: string): string {
 // ── Audit helper ──────────────────────────────────────────────────────────────
 async function audit(
   actor:  string,
-  action: "LOGIN" | "LOGOUT" | "RESET_REQUEST" | "RESET_CONFIRM" | "STAFF_CREATED" | "PASSWORD_CHANGED" | "REFRESH_REUSE",
+  action: "LOGIN" | "LOGOUT" | "RESET_REQUEST" | "RESET_CONFIRM" | "STAFF_CREATED" | "PASSWORD_CHANGED" | "REFRESH_REUSE" | "AFFILIATE_LOGIN" | "AFFILIATE_LOGIN_REDIRECT",
   note:   string
 ): Promise<void> {
   try {
@@ -120,31 +120,37 @@ router.post("/login", loginRateLimit, validate(LoginSchema),
       res.status(401).json({ success: false, error: "Invalid credentials" });
       return;
     }
-    // Affiliates CAN log in, but only into their own portal. The portal API
-    // is gated by role (middleware/affiliateAuth.ts) and resolves scope from
-    // the JWT subject, so an affiliate session cannot reach any staff route.
+
+    // ── An affiliate is not a staff member (ASE-2026-019) ──────────────
     //
+    // Affiliates have their own portal and their own login
+    // (POST /api/affiliate/login). Until they had one, they came in
+    // through this endpoint, which is the staff door: the same rate
+    // limit bucket, the same audit action, and a session that the
+    // dashboard sees as a member of staff.
+    //
+    // The answer is only given when the password was RIGHT. A wrong
+    // password and an unknown account both get "Invalid credentials", so
+    // this cannot be used to find out which accounts exist or what they
+    // are - the caller already proved they know the password.
+    if (user.role === "affiliate") {
+      await audit(username, "AFFILIATE_LOGIN_REDIRECT", "affiliate account refused at the staff login");
+      log.info("Affiliate account refused at the staff login", { userId: user.id });
+      res.status(403).json({
+        success: false,
+        error: "This is an affiliate account. Sign in at the affiliate portal.",
+        code: "AFFILIATE_ACCOUNT",
+      });
+      return;
+    }
+
     // The token carries the account's session epoch (ASE-2026-018): a
     // password change moves the epoch on, and every token minted before
     // that is refused from then on.
-    const { accessToken, refreshToken } = issueTokens({
+    const { accessToken, refreshToken } = await issueSessionTokens({
       id: user.id, username: user.username, role: user.role as any,
-      epoch: Number(user.session_epoch ?? 0),
+      sessionEpoch: Number(user.session_epoch ?? 0),
     });
-
-    // Store hashed refresh token in DB. A family id makes this token the
-    // root of a session chain: every rotation of it keeps the family, so
-    // the whole chain can be revoked in one statement (ASE-2026-023).
-    const tokenHash = hashRefreshToken(refreshToken);
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000); // 24 hours
-    const tokenId   = crypto.randomUUID();
-    const familyId  = crypto.randomUUID();
-
-    await pool.query(
-      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id)
-       VALUES (?, ?, ?, ?, ?)`,
-      [tokenId, user.id, tokenHash, expiresAt, familyId]
-    );
 
     // This body carries live session tokens — no cache may keep it.
     noStore(res);
@@ -675,21 +681,10 @@ router.patch("/change-password", authenticate,
       return;
     }
 
-    const { accessToken, refreshToken } = issueTokens({
+    const { accessToken, refreshToken } = await issueSessionTokens({
       id: user.id, username: me.username, role: me.role as any,
-      epoch: Number(me.session_epoch ?? 0),
+      sessionEpoch: Number(me.session_epoch ?? 0),
     });
-
-    const tokenHash = hashRefreshToken(refreshToken);
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000);
-    const tokenId   = crypto.randomUUID();
-    const familyId  = crypto.randomUUID();
-
-    await pool.query(
-      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id)
-       VALUES (?, ?, ?, ?, ?)`,
-      [tokenId, user.id, tokenHash, expiresAt, familyId]
-    );
 
     res.cookie("access_token",  accessToken,  ACCESS_COOKIE);
     res.cookie("refresh_token", refreshToken, REFRESH_COOKIE);

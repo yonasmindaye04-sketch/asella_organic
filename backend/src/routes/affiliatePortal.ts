@@ -26,13 +26,42 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import type { RowDataPacket } from "mysql2/promise";
 import crypto from "crypto";
 import pool from "../config/db.js";
-import { authenticate, revokeUserSessions } from "../middleware/auth.js";
+import { authenticate, issueSessionTokens, revokeUserSessions } from "../middleware/auth.js";
 import { affiliateOnly, requireAffiliate } from "../middleware/affiliateAuth.js";
-import { generalRateLimit } from "../middleware/rateLimit.js";
+import { affiliateLoginRateLimit, generalRateLimit } from "../middleware/rateLimit.js";
 import { buildAffiliateReport } from "../lib/affiliateReport.js";
 import { currentWeekPeriod } from "../lib/affiliateReport.js";
 import bcrypt from "bcryptjs";
 import { getJwtSecret } from "../config/jwtSecret.js";
+import { createLogger } from "../lib/logger.js";
+
+/**
+ * The hash a login compares against when the account does not exist.
+ *
+ * It costs the same bcrypt work as a real comparison, so the answer does
+ * not come back faster for an account that is not there.
+ */
+const DUMMY_HASH = "$2b$12$invalidhashpadding00000000000000000000000000";
+
+const IS_PROD = process.env.NODE_ENV === "production";
+
+/** The cookie the browser client presents to the portal. */
+const ACCESS_COOKIE = {
+  httpOnly: true,
+  secure:   IS_PROD,
+  sameSite: "strict" as const,
+  maxAge:   1 * 60 * 60 * 1_000, // 1 hour
+  path:     "/",
+};
+
+/** Scoped to the auth routes, like the staff cookie. */
+const REFRESH_COOKIE = {
+  httpOnly: true,
+  secure:   IS_PROD,
+  sameSite: "strict" as const,
+  maxAge:   24 * 60 * 60 * 1_000, // 24 hours
+  path:     "/api/auth",
+};
 
 const router = Router();
 
@@ -42,6 +71,149 @@ const router = Router();
  * arriving from a referral link has no session and must still be counted.
  */
 export const publicAffiliateRouter = Router();
+
+/**
+ * POST /api/affiliate/login  (public, no session yet)
+ * The affiliate portal has its own door (ASE-2026-019).
+ *
+ * Until it had one, affiliates signed in through the STAFF login
+ * endpoint. The portal is a separate product with a separate audience,
+ * but it shared the staff door: the staff rate limit bucket, the staff
+ * audit action, and a session the dashboard counted as a member of
+ * staff.
+ *
+ * This is that door:
+ *
+ *   • it only accepts accounts that are ACTUALLY affiliates - a linked,
+ *     active affiliate profile and a live staff account with the
+ *     affiliate role;
+ *   • "not an affiliate" is only said when the password was right, so
+ *     the endpoint cannot be used to find out which accounts exist or
+ *     what they are;
+ *   • it has its own rate limit bucket;
+ *   • the staff login refuses affiliate accounts and points here.
+ */
+publicAffiliateRouter.post("/login", affiliateLoginRateLimit, async (req, res) => {
+  const log = createLogger(req);
+  const { username, email, password } = req.body as {
+    username?: string;
+    email?: string;
+    password?: string;
+  };
+
+  // The staff login takes either a username or an email; so does this
+  // one, so that the user only ever types one thing.
+  const identifier = [username, email]
+    .find((value) => typeof value === "string" && value.trim().length > 0)
+    ?.trim();
+
+  if (!identifier || typeof password !== "string" || !password) {
+    res.status(422).json({ success: false, error: "Username and password are required." });
+    return;
+  }
+
+  const [rows] = await pool.query(
+    `SELECT u.id, u.username, u.full_name, u.role, u.password_hash, u.active,
+            u.deleted_at, u.session_epoch,
+            ap.id AS affiliate_id, ap.referral_code, ap.is_active AS profile_active,
+            ap.deleted_at AS profile_deleted
+       FROM staff_users u
+       LEFT JOIN affiliate_profiles ap ON ap.user_id = u.id
+      WHERE (u.email = ? OR u.username = ?)
+      LIMIT 1`,
+    [identifier, identifier]
+  ) as [RowDataPacket[], unknown];
+
+  const row = rows[0] as
+    | (RowDataPacket & {
+        id: string; username: string; full_name: string | null; role: string;
+        password_hash: string; active: number; deleted_at: Date | null;
+        session_epoch: number | null; affiliate_id: string;
+        referral_code: string; profile_active: number; profile_deleted: Date | null;
+      })
+    | undefined;
+
+  // The same work is done whether or not the account exists, so the
+  // answer does not depend on it.
+  const valid = row
+    ? await bcrypt.compare(password, row.password_hash)
+    : await bcrypt.compare(password, DUMMY_HASH);
+
+  const usable = Boolean(
+    row &&
+    valid &&
+    row.active &&
+    !row.deleted_at &&
+    row.profile_active &&
+    !row.profile_deleted
+  );
+
+  if (!row || !valid) {
+    log.warn("Failed affiliate login attempt", { username: identifier });
+    res.status(401).json({ success: false, error: "Invalid credentials" });
+    return;
+  }
+
+  // The portal is for affiliate accounts. A staff member who happens to
+  // have a referral profile is not one - the portal's own gate says the
+  // same thing (middleware/affiliateAuth.ts).
+  if (row.role !== "affiliate") {
+    res.status(403).json({
+      success: false,
+      error: "This account cannot sign in to the affiliate portal.",
+      code: "AFFILIATE_ACCOUNT_UNAVAILABLE",
+    });
+    return;
+  }
+
+  if (!usable) {
+    // The password was right, so this is not an enumeration: the caller
+    // already proves they know it.
+    res.status(403).json({
+      success: false,
+      error: "This account cannot sign in to the affiliate portal.",
+      code: "AFFILIATE_ACCOUNT_UNAVAILABLE",
+    });
+    return;
+  }
+
+  const { accessToken, refreshToken } = await issueSessionTokens({
+    id: row.id,
+    username: row.username,
+    role: "affiliate",
+    sessionEpoch: Number(row.session_epoch ?? 0),
+  });
+
+  res.cookie("access_token",  accessToken,  ACCESS_COOKIE);
+  res.cookie("refresh_token", refreshToken, REFRESH_COOKIE);
+
+  await pool.query(
+    `INSERT INTO audit_log (table_name, record_id, actor, action, new_values)
+     VALUES ('staff_users', ?, ?, 'AFFILIATE_LOGIN', ?)`,
+    [row.id, row.username, JSON.stringify({ affiliate_id: row.affiliate_id })]
+  ).catch(() => { /* never block the login */ });
+
+  log.info("Affiliate login", { userId: row.id });
+
+  // This body carries live session tokens - no cache may keep it.
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+
+  res.json({
+    success: true,
+    data: {
+      token:        accessToken,
+      refreshToken,
+      user: {
+        id:     row.id,
+        name:   row.full_name ?? row.username,
+        role:   "affiliate",
+        referral_code: row.referral_code,
+      },
+    },
+  });
+});
 
 /**
  * POST /api/affiliate/track-click  (public, no auth)

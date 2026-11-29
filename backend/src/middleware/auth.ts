@@ -378,6 +378,46 @@ export function issueTokens(
   return { accessToken, refreshToken, jti };
 }
 
+// ── Session issuers ───────────────────────────────────────────────────────────
+
+/**
+ * Mint a session for an account and store its refresh token.
+ *
+ * The refresh token is opaque: the client keeps the random string and the
+ * database only ever sees the digest of it. The token is the root of a
+ * family, so the whole chain it is rotated into can be revoked in one
+ * statement (ASE-2026-023).
+ *
+ * Used by every place that signs somebody in - the staff login and the
+ * affiliate portal login - so the two cannot drift apart.
+ */
+export async function issueSessionTokens(owner: {
+  id: string;
+  username: string;
+  role: TokenPayload["role"];
+  sessionEpoch: number;
+}): Promise<{ accessToken: string; refreshToken: string }> {
+  const { accessToken, refreshToken } = issueTokens({
+    id: owner.id,
+    username: owner.username,
+    role: owner.role,
+    epoch: owner.sessionEpoch,
+  });
+
+  const tokenHash  = crypto.createHash("sha256").update(refreshToken).digest("hex");
+  const expiresAt  = new Date(Date.now() + 24 * 60 * 60 * 1_000); // 24 hours
+  const tokenId    = crypto.randomUUID();
+  const familyId   = crypto.randomUUID();
+
+  await pool.query(
+    `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id)
+     VALUES (?, ?, ?, ?, ?)`,
+    [tokenId, owner.id, tokenHash, expiresAt, familyId]
+  );
+
+  return { accessToken, refreshToken };
+}
+
 // ── Session revocation ───────────────────────────────────────────────────────
 
 /**
