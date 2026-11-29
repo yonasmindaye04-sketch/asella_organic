@@ -54,30 +54,61 @@ let isRefreshing = false;
 let refreshPromise: Promise<boolean> | null = null;
 
 async function doRefresh(): Promise<boolean> {
-  try {
-    const storedRefresh = sessionStorage.getItem(REFRESH_TOKEN_KEY);
-    const res = await fetch(`${BASE_URL}/api/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: storedRefresh ? JSON.stringify({ refreshToken: storedRefresh }) : undefined,
-    });
-    if (!res.ok) return false;
+  // The refresh token lives in an HttpOnly cookie, and rotating it is a
+  // single-use operation (ASE-2026-023): the server spends the token it
+  // finds and hands out a new one. So the cookie is the credential -
+  // it is the one the server rotates in place, and it is the one every
+  // tab of this browser shares.
+  //
+  // The copy in sessionStorage is only a fallback for a client whose
+  // cookies are not being sent at all (a cross-site deployment, where
+  // a SameSite=Strict cookie never leaves the browser). It is used
+  // only when the cookie exchange failed.
+  const tryRefresh = async (body?: string): Promise<Response | null> => {
     try {
-      const json = await res.json();
-      if (json?.data?.token) {
-        sessionStorage.setItem(ACCESS_TOKEN_KEY, json.data.token);
-      }
-      if (json?.data?.refreshToken) {
-        sessionStorage.setItem(REFRESH_TOKEN_KEY, json.data.refreshToken);
-      }
+      return await fetch(`${BASE_URL}/api/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
     } catch {
-      // ignore body parse errors
+      return null;
     }
-    return true;
-  } catch {
-    return false;
+  };
+
+  let res = await tryRefresh();
+
+  if (!res || !res.ok) {
+    // Another tab of this browser may have rotated the cookie a moment
+    // ago. A refresh token is spent exactly once, so the copy that was
+    // in flight a second ago is stale by now - wait for the cookie to
+    // catch up and try it again before giving the session up.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    res = await tryRefresh();
   }
+
+  if ((!res || !res.ok) && sessionStorage.getItem(REFRESH_TOKEN_KEY)) {
+    // Last resort: a client whose cookies are not being sent at all
+    // (a cross-site deployment, where a SameSite=Strict cookie never
+    // leaves the browser) still has the copy in sessionStorage.
+    res = await tryRefresh(JSON.stringify({ refreshToken: sessionStorage.getItem(REFRESH_TOKEN_KEY) }));
+  }
+
+  if (!res || !res.ok) return false;
+
+  try {
+    const json = await res.json();
+    if (json?.data?.token) {
+      sessionStorage.setItem(ACCESS_TOKEN_KEY, json.data.token);
+    }
+    if (json?.data?.refreshToken) {
+      sessionStorage.setItem(REFRESH_TOKEN_KEY, json.data.refreshToken);
+    }
+  } catch {
+    // ignore body parse errors
+  }
+  return true;
 }
 
 async function request<T>(
@@ -154,6 +185,21 @@ async function request<T>(
   // Parse JSON (backend always returns JSON)
   try {
     const json = await res.json() as ApiResponse<T>;
+
+    // Adopt rotated session tokens. Changing a password ends every
+    // session of the account, including the one that made the request,
+    // and hands this device a new one (ASE-2026-018). A response that
+    // carries a token therefore replaces the stored one.
+    const rotated = (json as any)?.data;
+    if (rotated && typeof rotated === "object") {
+      if (typeof rotated.token === "string") {
+        sessionStorage.setItem(ACCESS_TOKEN_KEY, rotated.token);
+      }
+      if (typeof rotated.refreshToken === "string") {
+        sessionStorage.setItem(REFRESH_TOKEN_KEY, rotated.refreshToken);
+      }
+    }
+
     return json;
   } catch {
     return { success: false, error: `HTTP ${res.status}` };

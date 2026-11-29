@@ -16,7 +16,7 @@ import type { RowDataPacket } from "mysql2/promise";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import pool from "../config/db.js";
-import { authenticate, authorise } from "../middleware/auth.js";
+import { authenticate, authorise, invalidateUserStatusCache } from "../middleware/auth.js";
 import { require2FA } from "../middleware/2fa.js";
 import { validate } from "../middleware/validate.js";
 import { randomId } from "../lib/security.js";
@@ -665,14 +665,20 @@ router.delete("/affiliates/:id", require2FA, async (req, res) => {
 
     // Revoke any linked portal login.
     if (affiliate.user_id) {
+      // The session epoch moves on with the deactivation, so an access
+      // token that was already handed out stops working immediately
+      // instead of at the end of its lifetime (ASE-2026-018).
       await connection.query(
-        `UPDATE staff_users SET active = FALSE, updated_at = NOW() WHERE id = ?`,
+        `UPDATE staff_users
+         SET active = FALSE, session_epoch = session_epoch + 1, updated_at = NOW()
+         WHERE id = ?`,
         [(affiliate as RowDataPacket).user_id as string]
       );
       await connection.query(
         `DELETE FROM refresh_tokens WHERE user_id = ?`,
         [(affiliate as RowDataPacket).user_id as string]
       );
+      invalidateUserStatusCache((affiliate as RowDataPacket).user_id as string);
     }
 
     // Referral codes must stay unique; free the code for reuse. The old

@@ -18,7 +18,7 @@ import { Router, Request, Response, CookieOptions } from "express";
 import bcrypt   from "bcryptjs";
 import crypto   from "crypto";
 import pool     from "../config/db.js";
-import { authenticate, issueTokens, invalidateUserStatusCache } from "../middleware/auth.js";
+import { authenticate, issueTokens, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
 import { loginRateLimit } from "../middleware/rateLimit.js";
 import { validate }       from "../middleware/validate.js";
 import {
@@ -68,10 +68,21 @@ function noStore(res: Response): void {
   res.setHeader("Expires", "0");
 }
 
+// ── Refresh token helpers ────────────────────────────────────────────────────
+
+/**
+ * Refresh tokens are opaque: a random string the client keeps and the
+ * server only ever sees the digest of. The digest is what the table
+ * stores, so a dump of the database does not hand out live sessions.
+ */
+function hashRefreshToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
 // ── Audit helper ──────────────────────────────────────────────────────────────
 async function audit(
   actor:  string,
-  action: "LOGIN" | "LOGOUT" | "RESET_REQUEST" | "RESET_CONFIRM" | "STAFF_CREATED",
+  action: "LOGIN" | "LOGOUT" | "RESET_REQUEST" | "RESET_CONFIRM" | "STAFF_CREATED" | "PASSWORD_CHANGED" | "REFRESH_REUSE",
   note:   string
 ): Promise<void> {
   try {
@@ -92,7 +103,7 @@ router.post("/login", loginRateLimit, validate(LoginSchema),
     const { username, password } = req.body as { username: string; password: string };
 
     const [rows] = await pool.query(
-      `SELECT id, full_name, username, password_hash, role, location
+      `SELECT id, full_name, username, password_hash, role, location, session_epoch
        FROM staff_users WHERE (email = ? OR username = ?) AND active = true`,
       [username, username]
     ) as [any[], any];
@@ -112,18 +123,27 @@ router.post("/login", loginRateLimit, validate(LoginSchema),
     // Affiliates CAN log in, but only into their own portal. The portal API
     // is gated by role (middleware/affiliateAuth.ts) and resolves scope from
     // the JWT subject, so an affiliate session cannot reach any staff route.
+    //
+    // The token carries the account's session epoch (ASE-2026-018): a
+    // password change moves the epoch on, and every token minted before
+    // that is refused from then on.
     const { accessToken, refreshToken } = issueTokens({
       id: user.id, username: user.username, role: user.role as any,
+      epoch: Number(user.session_epoch ?? 0),
     });
 
-    // Store hashed refresh token in DB
-    const tokenHash = crypto.createHash("sha256").update(refreshToken).digest("hex");
+    // Store hashed refresh token in DB. A family id makes this token the
+    // root of a session chain: every rotation of it keeps the family, so
+    // the whole chain can be revoked in one statement (ASE-2026-023).
+    const tokenHash = hashRefreshToken(refreshToken);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000); // 24 hours
     const tokenId   = crypto.randomUUID();
+    const familyId  = crypto.randomUUID();
 
     await pool.query(
-      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)`,
-      [tokenId, user.id, tokenHash, expiresAt]
+      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id)
+       VALUES (?, ?, ?, ?, ?)`,
+      [tokenId, user.id, tokenHash, expiresAt, familyId]
     );
 
     // This body carries live session tokens — no cache may keep it.
@@ -149,76 +169,256 @@ router.post("/login", loginRateLimit, validate(LoginSchema),
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/auth/refresh
-// Accepts refresh token from cookie OR request body (backwards compatible).
+// Accepts refresh token from the request body OR the cookie.
+//
+// ASE-2026-023 - a refresh token is spent exactly once.
+//
+// The token used to be a row that was mutated in place on every
+// exchange, which meant:
+//
+//   * the exchange was a SELECT followed by an UPDATE with nothing in
+//     between, so two requests that presented the same token at the
+//     same moment both succeeded - one token, two sessions;
+//   * a replay was indistinguishable from a forgery, because the spent
+//     token was simply no longer in the table. A stolen token could be
+//     replayed without the server being able to recognise it as a
+//     replay, so the session it was cloned from could not be cut off.
+//
+// Now every exchange consumes the token (used_at) and mints a
+// successor in the same family. The consumption and the check happen
+// inside one transaction with the row locked, so the token can be spent
+// once and only once.
+//
+// A token that is presented after it was spent is a replay. If the
+// caller also holds a live session of their own - a browser that
+// carries the newer cookie alongside an older copy of the token - the
+// replay is treated as a stale duplicate and only that request is
+// refused. Without such a sibling session the token is treated as
+// stolen, and the whole family is revoked.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * How long a token that was just spent may be presented again before the
+ * session it belongs to is treated as compromised.
+ *
+ * Two clients that exchange the same token at the same moment - two
+ * tabs of the same browser, say - are not a thief, and cutting the
+ * session off on a race would sign a legitimate user out for no reason.
+ * A short window absorbs that race: the second presentation is refused,
+ * but the session survives.
+ *
+ * A presentation outside the window is a different animal. The client
+ * that made the first exchange has long since received its successor
+ * token, so anybody presenting the old one again is holding a copy that
+ * was never supposed to exist - and the whole family is cut off.
+ *
+ * REFRESH_REUSE_GRACE_MS tunes the window. 0 makes every replay a
+ * compromise.
+ */
+function refreshReuseGraceMs(): number {
+  const raw = Number(process.env.REFRESH_REUSE_GRACE_MS ?? 10000);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 10000;
+}
+
+/**
+ * Is the caller holding a live session of their own account in
+ * addition to the token they just presented?
+ *
+ * Used to tell a stale duplicate (the same session presented twice by
+ * a client that kept an old copy) apart from a replay by somebody who
+ * only has the token itself.
+ */
+async function hasLiveSiblingSession(
+  conn: any,
+  siblingToken: string | undefined,
+  record: any,
+): Promise<boolean> {
+  if (!siblingToken) return false;
+
+  const [rows] = await conn.query(
+    `SELECT t.id, t.user_id, t.used_at, t.revoked_at, t.expires_at
+       FROM refresh_tokens t
+      WHERE t.token_hash = ?
+      FOR UPDATE`,
+    [hashRefreshToken(siblingToken)]
+  ) as [any[], any];
+
+  const sibling = rows[0];
+  if (!sibling) return false;
+  if (sibling.used_at || sibling.revoked_at) return false;
+  if (new Date(sibling.expires_at) <= new Date()) return false;
+  return sibling.user_id === record.user_id;
+}
+
 router.post("/refresh", async (req: Request, res: Response): Promise<void> => {
   const log = createLogger(req);
 
-  // Prefer cookie, fall back to body (API clients)
-  const refreshToken: string | undefined =
-    req.cookies?.refresh_token ?? (req.body as any)?.refreshToken;
+  const bodyToken   = (req.body as any)?.refreshToken;
+  const cookieToken = req.cookies?.refresh_token;
 
-  if (!refreshToken) {
+  const bodyIsToken   = typeof bodyToken === "string" && bodyToken.length > 0;
+  const cookieIsToken = typeof cookieToken === "string" && cookieToken.length > 0;
+
+  // A token in the body is the credential the caller meant to present.
+  // The cookie is the fallback for browsers, which send it automatically.
+  const presented = bodyIsToken ? bodyToken : (cookieIsToken ? cookieToken : undefined);
+
+  if (!presented) {
     res.status(400).json({ success: false, error: "Refresh token required" });
     return;
   }
 
-  const tokenHash = crypto.createHash("sha256").update(refreshToken).digest("hex");
+  // The other credential the caller carried, if any. It is only ever
+  // used as evidence that the caller holds a session of their own.
+  const siblingToken = bodyIsToken && cookieIsToken && cookieToken !== presented
+    ? cookieToken
+    : undefined;
 
-  const [rows] = await pool.query(
-    `SELECT t.id AS token_id, t.user_id, t.expires_at,
-            u.username, u.full_name, u.role, u.active
-     FROM refresh_tokens t
-     JOIN staff_users u ON t.user_id = u.id
-     WHERE t.token_hash = ?`,
-    [tokenHash]
-  ) as [any[], any];
+  const tokenHash = hashRefreshToken(presented);
+  const conn = await pool.getConnection();
 
-  const record = rows[0];
+  try {
+    await conn.beginTransaction();
 
-  if (!record) {
-    res.status(401).json({ success: false, error: "Invalid refresh token" });
-    return;
+    const [rows] = await conn.query(
+      `SELECT t.id AS token_id, t.user_id, t.expires_at, t.family_id, t.used_at, t.revoked_at,
+              u.username, u.full_name, u.role, u.active, u.deleted_at, u.session_epoch
+         FROM refresh_tokens t
+         JOIN staff_users u ON t.user_id = u.id
+        WHERE t.token_hash = ?
+        FOR UPDATE`,
+      [tokenHash]
+    ) as [any[], any];
+
+    const record = rows[0];
+
+    if (!record) {
+      await conn.rollback();
+      res.status(401).json({ success: false, error: "Invalid refresh token" });
+      return;
+    }
+
+    if (record.revoked_at) {
+      await conn.rollback();
+      res.status(401).json({ success: false, error: "Refresh token revoked" });
+      return;
+    }
+
+    // ── The token was already spent: this is a replay ─────────────────────
+    if (record.used_at) {
+      const spentAtMs = new Date(record.used_at).getTime();
+      const ageMs     = Date.now() - spentAtMs;
+      const graceMs   = refreshReuseGraceMs();
+      // A token spent a moment ago may be the other half of a race
+      // between two clients that presented it at the same time.
+      const justSpent =
+        Number.isFinite(spentAtMs) && ageMs >= -5000 && ageMs < graceMs;
+
+      const duplicate = justSpent || (await hasLiveSiblingSession(conn, siblingToken, record));
+
+      if (!duplicate) {
+        // No live session of their own: assume the token was stolen and
+        // cut off the whole family it belongs to.
+        await conn.query(
+          `UPDATE refresh_tokens SET revoked_at = NOW()
+            WHERE family_id = ? AND revoked_at IS NULL`,
+          [record.family_id || record.token_id]
+        );
+        await conn.commit();
+
+        log.warn("Refresh token replay detected - token family revoked", {
+          userId: record.user_id,
+        });
+        await audit(record.user_id, "REFRESH_REUSE", "refresh token replayed");
+
+        res.status(401).json({
+          success: false,
+          error: "Refresh token has already been used. Please sign in again.",
+        });
+        return;
+      }
+
+      // A stale copy of a token the caller already rotated. Refuse this
+      // request, but leave the session alone - the caller still holds a
+      // live one.
+      await conn.rollback();
+      res.status(401).json({ success: false, error: "Refresh token has already been used." });
+      return;
+    }
+
+    if (new Date(record.expires_at) <= new Date()) {
+      await conn.query(`DELETE FROM refresh_tokens WHERE id = ?`, [record.token_id]);
+      await conn.commit();
+      res.status(401).json({ success: false, error: "Refresh token expired" });
+      return;
+    }
+
+    if (!record.active || record.deleted_at) {
+      await conn.rollback();
+      res.status(401).json({ success: false, error: "Account deactivated" });
+      return;
+    }
+
+    // ── Spend the token ───────────────────────────────────────────────────
+    // This UPDATE is the single point of truth. Two requests that
+    // present the same token at the same moment serialise on the row
+    // lock above; exactly one of them changes a row here, and the other
+    // finds nothing to change and is told the token was already used.
+    const [spent] = await conn.query(
+      `UPDATE refresh_tokens SET used_at = NOW()
+        WHERE id = ? AND used_at IS NULL`,
+      [record.token_id]
+    ) as [any, any];
+
+    if (!spent || spent.affectedRows === 0) {
+      await conn.rollback();
+      res.status(401).json({ success: false, error: "Refresh token has already been used." });
+      return;
+    }
+
+    // ── Mint the successor ─────────────────────────────────────────────────
+    const newTokens = issueTokens({
+      id: record.user_id, username: record.username, role: record.role as any,
+      epoch: Number(record.session_epoch ?? 0),
+    });
+
+    const newHash      = hashRefreshToken(newTokens.refreshToken);
+    const newExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000); // 24 hours
+    const newTokenId   = crypto.randomUUID();
+    const familyId     = record.family_id || record.token_id;
+
+    await conn.query(
+      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id, parent_id)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [newTokenId, record.user_id, newHash, newExpiresAt, familyId, record.token_id]
+    );
+
+    await conn.commit();
+
+    // Reissue cookies
+    res.cookie("access_token",  newTokens.accessToken,  ACCESS_COOKIE);
+    res.cookie("refresh_token", newTokens.refreshToken, REFRESH_COOKIE);
+
+    log.info("Token refreshed", { userId: record.user_id });
+
+    // This body carries live session tokens — no cache may keep it.
+    noStore(res);
+
+    res.json({
+      success: true,
+      data: {
+        token:        newTokens.accessToken,
+        refreshToken: newTokens.refreshToken,
+        user: { id: record.user_id, name: record.full_name, role: record.role },
+      },
+    });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    log.error("Token refresh failed", err);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  } finally {
+    conn.release();
   }
-  if (new Date() > new Date(record.expires_at)) {
-    await pool.query(`DELETE FROM refresh_tokens WHERE id = ?`, [record.token_id]);
-    res.status(401).json({ success: false, error: "Refresh token expired" });
-    return;
-  }
-  if (!record.active) {
-    res.status(401).json({ success: false, error: "Account deactivated" });
-    return;
-  }
-
-  const newTokens = issueTokens({
-    id: record.user_id, username: record.username, role: record.role as any,
-  });
-
-  const newHash      = crypto.createHash("sha256").update(newTokens.refreshToken).digest("hex");
-  const newExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000); // 24 hours
-
-  await pool.query(
-    `UPDATE refresh_tokens SET token_hash = ?, expires_at = ? WHERE id = ?`,
-    [newHash, newExpiresAt, record.token_id]
-  );
-
-  // Reissue cookies
-  res.cookie("access_token",  newTokens.accessToken,  ACCESS_COOKIE);
-  res.cookie("refresh_token", newTokens.refreshToken, REFRESH_COOKIE);
-
-  log.info("Token refreshed", { userId: record.user_id });
-
-  // This body carries live session tokens — no cache may keep it.
-  noStore(res);
-
-  res.json({
-    success: true,
-    data: {
-      token:        newTokens.accessToken,
-      refreshToken: newTokens.refreshToken,
-      user: { id: record.user_id, name: record.full_name, role: record.role },
-    },
-  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -237,13 +437,32 @@ router.post("/logout", authenticate,
       [user.jti, expiresAt]
     );
 
-    // Revoke refresh token — check cookie first, then body
+    // Revoke the refresh token family — check cookie first, then body.
+    //
+    // A logout is meant to end THIS session, and the family is exactly
+    // this session: the token that was presented and every token it was
+    // rotated into. Revoking the family rather than the single row means
+    // a copy of an old token from this session cannot be used to get
+    // back in either.
     const incomingRefresh: string | undefined =
       req.cookies?.refresh_token ?? (req.body as any)?.refreshToken;
 
     if (incomingRefresh) {
-      const tokenHash = crypto.createHash("sha256").update(incomingRefresh).digest("hex");
-      await pool.query(`DELETE FROM refresh_tokens WHERE token_hash = ?`, [tokenHash]);
+      const tokenHash = hashRefreshToken(incomingRefresh);
+      const [tokenRows] = await pool.query(
+        `SELECT t.id AS token_id, t.family_id FROM refresh_tokens t
+          WHERE t.token_hash = ? LIMIT 1`,
+        [tokenHash]
+      ) as [any[], any];
+
+      const familyId = tokenRows[0]?.family_id || tokenRows[0]?.token_id;
+      if (familyId) {
+        await pool.query(
+          `UPDATE refresh_tokens SET revoked_at = NOW()
+            WHERE family_id = ? AND revoked_at IS NULL`,
+          [familyId]
+        );
+      }
     }
 
     // Clear cookies for browser clients
@@ -377,11 +596,9 @@ router.put("/reset-password", validate(ResetConfirmSchema),
       return;
     }
 
-    // Revoke all refresh tokens after password change
-    await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [userId]).catch(() => {});
-
-    // Invalidate active session cache
-    invalidateUserStatusCache(userId);
+    // Revoke every session of this account - the refresh tokens AND the
+    // access tokens that were already handed out (ASE-2026-018).
+    await revokeUserSessions(userId);
 
     await audit(userId, "RESET_CONFIRM", "password changed via token");
     log.info("Password reset confirmed", { userId });
@@ -391,6 +608,21 @@ router.put("/reset-password", validate(ResetConfirmSchema),
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PATCH /api/auth/change-password
+//
+// ASE-2026-018 - changing the password revokes the sessions that were
+// already handed out.
+//
+// The old behaviour deleted the refresh tokens and stopped there. The
+// access tokens were left alone, so a stolen access token kept working
+// for up to another hour: a person who changes their password because
+// they believe the credential may be compromised is exactly the person
+// who needs the old sessions to die.
+//
+// Now the account's session epoch moves on, which refuses every access
+// token that was minted before the change. The caller is not left in
+// the dark: the response carries a freshly minted session for THIS
+// request, so the device that changed the password stays signed in and
+// every other device is signed out.
 // ─────────────────────────────────────────────────────────────────────────────
 router.patch("/change-password", authenticate,
   async (req: Request, res: Response): Promise<void> => {
@@ -426,12 +658,57 @@ router.patch("/change-password", authenticate,
       [hash, user.id]
     );
 
-    // Optional: Revoke refresh tokens, so other devices are logged out
-    await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [user.id]).catch(() => {});
+    // Cut every session of this account: the refresh tokens and the
+    // access tokens alike.
+    await revokeUserSessions(user.id);
 
-    await audit(user.id, "RESET_CONFIRM", "password changed by user");
+    // ...and hand this one device a new session, so the person who just
+    // proved they know the password is not signed out of the browser
+    // they are using.
+    const [afterRows] = await pool.query(
+      `SELECT username, full_name, role, session_epoch FROM staff_users WHERE id = ?`,
+      [user.id]
+    ) as [any[], any];
+    const me = afterRows[0];
+    if (!me) {
+      res.status(404).json({ success: false, error: "User not found" });
+      return;
+    }
+
+    const { accessToken, refreshToken } = issueTokens({
+      id: user.id, username: me.username, role: me.role as any,
+      epoch: Number(me.session_epoch ?? 0),
+    });
+
+    const tokenHash = hashRefreshToken(refreshToken);
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000);
+    const tokenId   = crypto.randomUUID();
+    const familyId  = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, family_id)
+       VALUES (?, ?, ?, ?, ?)`,
+      [tokenId, user.id, tokenHash, expiresAt, familyId]
+    );
+
+    res.cookie("access_token",  accessToken,  ACCESS_COOKIE);
+    res.cookie("refresh_token", refreshToken, REFRESH_COOKIE);
+
+    await audit(user.id, "PASSWORD_CHANGED", "password changed by user");
     log.info("User changed their password", { userId: user.id });
-    res.json({ success: true, data: { message: "Password changed successfully." } });
+
+    // This body carries live session tokens — no cache may keep it.
+    noStore(res);
+
+    res.json({
+      success: true,
+      data: {
+        message: "Password changed successfully. All other sessions have been signed out.",
+        token: accessToken,
+        refreshToken,
+        user: { id: user.id, name: me.full_name, role: me.role },
+      },
+    });
   }
 );
 

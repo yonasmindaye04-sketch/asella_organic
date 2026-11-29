@@ -29,12 +29,41 @@ export interface TokenPayload {
   username: string;
   role:     "admin" | "manager" | "employee" | "affiliate" | "delivery" | "vendor" | "call_center" | "store_manager" | "tech_support";
   jti:      string;
+  /**
+   * The session epoch of the account when this token was minted.
+   *
+   * Optional because tokens minted before ASE-2026-018 carry no epoch
+   * claim. Those are read as epoch 0, which is what a fresh account
+   * has, so a deploy does not sign anybody out - but the first
+   * password change moves the account to epoch 1 and every token that
+   * predates it stops working.
+   */
+  epoch?:   number;
 }
+
+/**
+ * The claims a token is minted with. Unlike TokenPayload - which
+ * describes a token that came back from the wire, and may predate the
+ * epoch claim - these are the claims the application is issuing, so the
+ * epoch is required: a token cannot be minted without saying which
+ * generation of the account's sessions it belongs to.
+ */
+export type SessionClaims = Omit<TokenPayload, "jti" | "epoch"> & { epoch: number };
 
 interface UserStatusCacheEntry {
   exists: boolean;
   active: boolean;
   role: TokenPayload["role"];
+  /**
+   * The account's session epoch at the time the entry was cached. A
+   * token minted before a password change carries an older epoch and
+   * is refused.
+   */
+  tokenEpoch: number;
+  /**
+   * The cache generation this entry was read in. See statusCacheGeneration.
+   */
+  generation: number;
 }
 
 declare global {
@@ -53,7 +82,25 @@ export const userStatusCache = new LRUCache<string, UserStatusCacheEntry>({
   ttl: 1000 * 30, // 30 seconds
 });
 
+/**
+ * Generation counter for the status cache.
+ *
+ * Deleting one entry is not enough. A request that read the account
+ * BEFORE a change (a password change, a deactivation) can put its
+ * stale reading back into the cache AFTER the change invalidated it -
+ * the read and the write are not one atomic step. The account would
+ * then look unchanged for the rest of the cache's 30 second lifetime.
+ *
+ * Every entry carries the generation it was read in, and a generation
+ * bump retires every entry at once. A stale reading that lands after
+ * the bump is retired with it, so the next request reads the account
+ * again. The cost is one extra indexed read per account after a
+ * change - which is exactly when a fresh reading matters.
+ */
+let statusCacheGeneration = 0;
+
 export function invalidateUserStatusCache(userId?: string): void {
+  statusCacheGeneration++;
   if (userId) {
     userStatusCache.delete(userId);
   } else {
@@ -145,22 +192,30 @@ async function resolveSession(token: string): Promise<SessionResolution> {
   }
 
   // Re-check user active & deletion status in DB with 30s LRU cache (F-10)
+  let status = userStatusCache.get(payload.id);
   try {
-    let status = userStatusCache.get(payload.id);
+    if (status && status.generation !== statusCacheGeneration) {
+      // Read before a change that has since happened - do not trust it.
+      status = undefined;
+    }
+
     if (!status) {
+      const generationAtRead = statusCacheGeneration;
       const [userRows] = await pool.query(
-        `SELECT active, deleted_at, role FROM staff_users WHERE id = ? LIMIT 1`,
+        `SELECT active, deleted_at, role, session_epoch FROM staff_users WHERE id = ? LIMIT 1`,
         [payload.id]
       ) as [any[], any];
 
       if (userRows.length === 0) {
-        status = { exists: false, active: false, role: payload.role };
+        status = { exists: false, active: false, role: payload.role, tokenEpoch: 0, generation: generationAtRead };
       } else {
         const u = userRows[0];
         status = {
           exists: true,
           active: Boolean(u.active) && u.deleted_at === null,
           role: u.role,
+          tokenEpoch: Number(u.session_epoch ?? 0),
+          generation: generationAtRead,
         };
       }
       userStatusCache.set(payload.id, status);
@@ -176,6 +231,27 @@ async function resolveSession(token: string): Promise<SessionResolution> {
     }
   } catch (err) {
     console.error("[authenticate] Error verifying user status:", err);
+  }
+
+  // ASE-2026-018 — session epoch. The token says which generation of
+  // the account's sessions it was minted in; the account says which
+  // generation is current. A password change moves the account forward
+  // one generation, and every access token from an earlier generation
+  // is refused from the next request onwards.
+  //
+  // The epoch rides in the same cached row as the active flag, so this
+  // costs no extra query. A password change invalidates that cache
+  // entry, so in the single-process deployment this codebase ships,
+  // the revocation takes effect on the very next request.
+  if (status) {
+    const tokenEpoch = Number(payload.epoch ?? 0);
+    if (tokenEpoch !== status.tokenEpoch) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Session has been revoked. Please sign in again.",
+      };
+    }
   }
 
   return { ok: true, payload };
@@ -286,7 +362,7 @@ export function authorise(...roles: string[]) {
 // ── Token issuers ─────────────────────────────────────────────────────────────
 
 export function issueToken(
-  payload:   Omit<TokenPayload, "jti">,
+  payload:   SessionClaims,
   expiresIn  = "7d"
 ): string {
   const jti = crypto.randomBytes(16).toString("hex");
@@ -294,10 +370,46 @@ export function issueToken(
 }
 
 export function issueTokens(
-  payload: Omit<TokenPayload, "jti">
+  payload: SessionClaims
 ): { accessToken: string; refreshToken: string; jti: string } {
   const jti          = crypto.randomBytes(16).toString("hex");
   const accessToken  = signJwt({ ...payload, jti }, { expiresIn: "1h" } as any);
   const refreshToken = crypto.randomBytes(40).toString("hex");
   return { accessToken, refreshToken, jti };
+}
+
+// ── Session revocation ───────────────────────────────────────────────────────
+
+/**
+ * Cut every session of an account, live ones included.
+ *
+ * Called whenever a credential changes - the account's own password
+ * change, an administrator resetting somebody's password, a reset
+ * through the recovery flow. Three things happen:
+ *
+ *   1. The session epoch is incremented. Every access token that was
+ *      already minted carries the old epoch, so the very next request
+ *      with one of those tokens is refused. This is what makes ASE-2026-018
+ *      - "changing the password does not revoke the access tokens that
+ *      were already handed out" - go away.
+ *   2. Every refresh token of the account is deleted, so no session can
+ *      be renewed either.
+ *   3. The cached account status is dropped, so the new epoch is what
+ *      the next request reads.
+ *
+ * The caller that changed the password can mint itself a fresh session
+ * afterwards (see routes/auth.ts) - that caller's old token is revoked
+ * like everybody else's, and it is handed a new one in the same
+ * response.
+ */
+export async function revokeUserSessions(userId: string): Promise<void> {
+  await pool.query(
+    `UPDATE staff_users SET session_epoch = session_epoch + 1, updated_at = NOW()
+     WHERE id = ?`,
+    [userId]
+  );
+
+  await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [userId]);
+
+  invalidateUserStatusCache(userId);
 }

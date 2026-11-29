@@ -20,7 +20,7 @@ import crypto         from "crypto";
 import { generateSecret, generateURI, verifySync } from "otplib";
 import qrcode         from "qrcode";
 import pool           from "../config/db.js";
-import { authenticate, authorise, invalidateUserStatusCache } from "../middleware/auth.js";
+import { authenticate, authorise, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
 import { require2FA }  from "../middleware/2fa.js";
 import { createLogger } from "../lib/logger.js";
 import { entityIdParam } from "../lib/ids.js";
@@ -896,7 +896,10 @@ router.patch(
 
       invalidateUserStatusCache(staffId);
       if (active === false || passwordChanged) {
-        await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [staffId]).catch(() => {});
+        // A credential change, or a deactivation, ends every session of
+        // that account - including the access tokens that were already
+        // handed out (ASE-2026-018).
+        await revokeUserSessions(staffId);
       }
       log.info("Staff updated", { staffId: req.params.id });
       res.json({ success: true, data: { message: "Staff updated." } });
@@ -942,8 +945,7 @@ router.put(
       }
 
       // Revoke all sessions after password change
-      await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [staffId]).catch(() => {});
-      invalidateUserStatusCache(staffId);
+      await revokeUserSessions(staffId);
 
       log.info("Staff password reset", { staffId, by: req.user!.id });
       res.json({ success: true, data: { message: "Password updated. All sessions revoked." } });
@@ -1010,7 +1012,7 @@ router.delete(
       }
 
       // Revoke all active sessions for deleted user
-      await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [staffId]).catch(() => {});
+      await revokeUserSessions(staffId);
 
       await pool.query(
         `INSERT INTO audit_log (table_name, record_id, actor, action, old_values)
@@ -1066,8 +1068,7 @@ router.patch(
       );
 
       // Revoke all sessions after password change
-      await pool.query(`DELETE FROM refresh_tokens WHERE user_id = ?`, [staffId]).catch(() => {});
-      invalidateUserStatusCache(staffId);
+      await revokeUserSessions(staffId);
 
       log.info("Staff password reset", { staffId, by: req.user!.id });
       res.json({ success: true, data: { message: "Password updated. All sessions revoked." } });

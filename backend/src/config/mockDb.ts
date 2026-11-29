@@ -1898,6 +1898,10 @@ export async function executeMockQuery(
       user_id: params[1],
       token_hash: params[2],
       expires_at: params[3],
+      family_id: params[4] || params[0],
+      parent_id: params[5] ?? null,
+      used_at: null,
+      revoked_at: null,
     });
     return [{ affectedRows: 1 }, []];
   }
@@ -1913,16 +1917,53 @@ export async function executeMockQuery(
           token_id: rt.id,
           user_id: rt.user_id,
           expires_at: rt.expires_at,
+          family_id: rt.family_id || rt.id,
+          used_at: rt.used_at ?? null,
+          revoked_at: rt.revoked_at ?? null,
           username: u.username,
           full_name: u.full_name,
           role: u.role,
           active: u.active,
+          deleted_at: u.deleted_at ?? null,
+          session_epoch: Number(u.session_epoch ?? 0),
         },
       ],
       [],
     ];
   }
   if (sqlLower.includes("update refresh_tokens")) {
+    // Spend a token: the single point of truth for "this token was used".
+    if (sqlLower.includes("set used_at")) {
+      const rt = store.refresh_tokens.find((t) => t.id === params[0] && !t.used_at);
+      if (rt) {
+        rt.used_at = daysAgo(0);
+        return [{ affectedRows: 1 }, []];
+      }
+      return [{ affectedRows: 0 }, []];
+    }
+    // Revoke a whole family.
+    if (sqlLower.includes("set revoked_at") && sqlLower.includes("family_id = ?")) {
+      const familyId = params[0];
+      let affected = 0;
+      for (const t of store.refresh_tokens) {
+        if ((t.family_id || t.id) === familyId && !t.revoked_at) {
+          t.revoked_at = daysAgo(0);
+          affected++;
+        }
+      }
+      return [{ affectedRows: affected }, []];
+    }
+    if (sqlLower.includes("set revoked_at")) {
+      let affected = 0;
+      for (const t of store.refresh_tokens) {
+        if (!t.revoked_at) {
+          t.revoked_at = daysAgo(0);
+          affected++;
+        }
+      }
+      return [{ affectedRows: affected }, []];
+    }
+    // Legacy in-place rotation.
     const rt = store.refresh_tokens.find((t) => t.id === params[2]);
     if (rt) {
       rt.token_hash = params[0];
@@ -1931,7 +1972,27 @@ export async function executeMockQuery(
     return [{ affectedRows: rt ? 1 : 0 }, []];
   }
   if (sqlLower.includes("delete from refresh_tokens")) {
-    return [{ affectedRows: 1 }, []];
+    let affected: number;
+    if (sqlLower.includes("where token_hash = ?")) {
+      const hash = params[0];
+      const before = store.refresh_tokens.length;
+      store.refresh_tokens = store.refresh_tokens.filter((t) => t.token_hash !== hash);
+      affected = before - store.refresh_tokens.length;
+    } else if (sqlLower.includes("where user_id = ?")) {
+      const userId = params[0];
+      const before = store.refresh_tokens.length;
+      store.refresh_tokens = store.refresh_tokens.filter((t) => t.user_id !== userId);
+      affected = before - store.refresh_tokens.length;
+    } else if (sqlLower.includes("where id = ?")) {
+      const id = params[0];
+      const before = store.refresh_tokens.length;
+      store.refresh_tokens = store.refresh_tokens.filter((t) => t.id !== id);
+      affected = before - store.refresh_tokens.length;
+    } else {
+      affected = store.refresh_tokens.length;
+      store.refresh_tokens = [];
+    }
+    return [{ affectedRows: affected }, []];
   }
 
   // ── 2a. Affiliates & Referrals (must run before staff_users / customers due to JOINs & subqueries) ──
@@ -2034,12 +2095,12 @@ export async function executeMockQuery(
           (String(u.username || "").toLowerCase() === identifier ||
             String(u.email || "").toLowerCase() === identifier)
       );
-      return [user ? [user] : [], []];
+      return [user ? [{ ...user, session_epoch: Number(user.session_epoch ?? 0) }] : [], []];
     }
     if (sqlLower.includes("where id = ?")) {
       const id = params[0];
       const user = store.staff_users.find((u) => u.id === id && !u.deleted_at);
-      return [user ? [user] : [], []];
+      return [user ? [{ ...user, session_epoch: Number(user.session_epoch ?? 0) }] : [], []];
     }
     if (sqlLower.includes("where username = ?")) {
       const username = String(params[0] || "").toLowerCase();
@@ -2132,6 +2193,8 @@ export async function executeMockQuery(
               (u as any).must_change_password = 0;
             } else if (assignment.includes("must_change_password = true") || assignment.includes("must_change_password = 1")) {
               (u as any).must_change_password = 1;
+            } else if (assignment.includes("session_epoch = session_epoch + 1")) {
+              (u as any).session_epoch = Number((u as any).session_epoch ?? 0) + 1;
             }
           }
         } else {
@@ -2163,6 +2226,7 @@ export async function executeMockQuery(
       role: params[5] || "employee",
       active: 1,
       two_factor_enabled: 0,
+      session_epoch: 0,
       created_at: daysAgo(0),
       updated_at: daysAgo(0),
       deleted_at: null,
