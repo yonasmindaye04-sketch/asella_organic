@@ -67,16 +67,15 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty-five findings have been fixed
+**Status since that run (2026-11-28).** Twenty-six findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
 -009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -021,
--022, -023, -024, -027 and -028. The pull request each fix landed in, and the regression test
-that covers it, are listed in the "Fixed" table below.
+-022, -023, -024, -026, -027 and -028. The pull request each fix landed in,
+and the regression test that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
-credentials that are in the git history and then rewrite it). The Low finding
-ASE-2026-026 is open as well.
+credentials that are in the git history and then rewrite it).
 
 ---
 
@@ -86,7 +85,6 @@ ASE-2026-026 is open as well.
 |---|---|---|---|---|---|---|
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
-| ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
 
 ---
 
@@ -127,6 +125,7 @@ ASE-2026-026 is open as well.
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | already fixed in `2dc88ef` - verified 2026-11-30; hardened in PR #14 | PR #14 - `backend/tests/integration/password-reset.test.ts` (6 cases) |
 | ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | PR #15 - 2026-11-30 | PR #15 - `backend/tests/integration/token-audience.test.ts` (6 cases) |
 | ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | PR #15 - 2026-11-30 | PR #15 - `backend/tests/unit/spa-routes.test.ts` (6 cases), `backend/tests/integration/spa-fallback.test.ts` (4 cases) |
+| ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | PR #16 - 2026-11-30 | PR #16 - `backend/tests/integration/order-tracking-token.test.ts` (10 cases), `frontend/tests/utils/tracking.test.ts` (6 cases) |
 
 ---
 
@@ -731,7 +730,10 @@ handler.
 
 ### ASE-2026-026 — Order identifiers are only 32 bits
 
-**Severity:** Low · **Status:** Open
+**Severity:** Low · **Status:** Fixed
+
+**Fixed in:** PR #16 (2026-11-30). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
 
 Order ids are built as `ORD-${date}-${randomId(4)}` at
 `backend/src/routes/orders.ts:186`, where `randomId(4)` is
@@ -752,10 +754,28 @@ public tracking endpoint returns the customer's phone, address, and notes for
 any valid order id. An order id is a database key being used as a capability,
 and a 32-bit key is a weak capability.
 
-**Fix:** issue a separate, high-entropy order token for tracking — for example
-a UUIDv4 returned only to the ordering customer — and require it in
-`GET /api/orders/track/:id`. Raising the id to 128 bits is a reasonable
-alternative but does not solve the underlying misuse of the key.
+**Fix.** The order id stopped being the capability. Every order now carries a
+**tracking token** — a UUIDv4 (122 bits), issued once, when the order is
+placed — and `GET /api/orders/track/:id` requires it. The customer receives
+it on the page that confirms the order, and the client keeps it so that the
+order can be tracked again from the same browser. The order id stays what it
+is: a database key that is printed on a receipt, shown to the staff and
+written into a chat message.
+
+A wrong token and an unknown order give the same answer, so the endpoint
+cannot be used to find out which order ids exist.
+
+The id itself also got eight random bytes instead of four — 64 bits rather
+than 32. That does not make it a secret, and it is not meant to: an identifier
+that is not a capability should not be one bit away from being one.
+
+**Rollout.** `backend/db/sql/070_order_tracking_token.sql` adds the column,
+gives the orders that are already there a token, and makes the column
+`NOT NULL DEFAULT (UUID())` with a unique index. Those older tokens are not
+known to the customers who placed the orders: a customer who tracked an old
+order by its id has to ask the shop for the tracking link. That is the point
+of the change — the id was never meant to be the key to somebody else's
+address.
 
 **Regression test:** ASE-BUSL-22.
 
