@@ -67,17 +67,16 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty findings have been fixed
+**Status since that run (2026-11-28).** Twenty-one findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
--009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -022, -023, -024
-and -025. The pull request each fix landed in, and the regression test that
-covers it, are listed in the "Fixed" table below.
+-009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -022, -023,
+-024 and -025. The pull request each fix landed in, and the regression test
+that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
-credentials that are in the git history and then rewrite it). The
-affiliate-login ASE-2026-019 is open as well, as are the Low findings
-ASE-2026-020, -021, -026, -027 and -028.
+credentials that are in the git history and then rewrite it). The Low findings
+ASE-2026-020, -021, -026, -027 and -028 are open as well.
 
 ---
 
@@ -87,7 +86,6 @@ ASE-2026-020, -021, -026, -027 and -028.
 |---|---|---|---|---|---|---|
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
-| ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | ASE-ATHN-01 | Product | 30 days | Open |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | ASE-SC-14 | Engineering | 90 days | Open |
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | ASE-MAN-07 | Engineering | 90 days | Open |
@@ -128,6 +126,7 @@ ASE-2026-020, -021, -026, -027 and -028.
 | ASE-2026-017 | Medium | Orders are accepted above available stock; stock is only deducted at fulfilment | PR #11 - 2026-11-29 | PR #11 - `backend/tests/integration/stock-reservation.test.ts` (7 cases) |
 | ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 | ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
+| ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | PR #12 - 2026-11-30 | PR #12 - `backend/tests/integration/affiliate-login.test.ts` (7 cases), `frontend/tests/services/affiliateLogin.test.ts` (4 cases) |
 
 ---
 
@@ -377,6 +376,42 @@ check runs several rounds before reporting.
 running the handler, and treat a conflict as "already in flight".
 
 **Regression test:** ASE-BUSL-19.
+
+---
+
+### ASE-2026-019 — The affiliate portal has no login of its own
+
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** PR #12 (2026-11-30). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
+
+The affiliate portal exposed `/api/affiliate/me` and the rest of its portal
+API, but it had no login of its own. An affiliate therefore signed in through
+`POST /api/auth/login` - the staff door - and the portal API only checked the
+role that came back in the token.
+
+**Impact:** the two populations shared one door. Affiliate guesses spent the
+staff login's rate limit bucket, affiliate logins were audited as staff
+logins, and an affiliate account was a session the staff dashboard counted as
+a member of staff. The separation existed only inside the portal's own
+middleware, one request later, and only for the routes that middleware
+guards.
+
+**Fix:** give the portal its own door. `POST /api/affiliate/login` accepts
+only accounts that really are affiliates - the staff account is live, its role
+is `affiliate`, and it has a linked, active `affiliate_profiles` row - and it
+has its own rate limit bucket and its own audit action. The staff login
+refuses an affiliate account and says so, and the client then signs the
+affiliate in at the portal door, so a person still types one name and one
+password either way.
+
+The refusals are ordered so that the endpoint cannot be used to find out
+which accounts exist: a wrong password and an unknown account are answered
+identically ("Invalid credentials", 401), and "that is not an affiliate
+account" is only said once the password was right.
+
+**Regression test:** ASE-ATHN-01.
 
 ---
 
