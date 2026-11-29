@@ -562,19 +562,13 @@ router.put("/reset-password", validate(ResetConfirmSchema),
     const log = createLogger(req);
     const { token, new_password } = req.body as { token: string; new_password: string };
 
-    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-
-    // Check if token was already used (DB-persisted, multi-process safe - F-11)
-    const [existing] = await pool.query(
-      `SELECT 1 FROM used_reset_tokens WHERE token_hash = ? LIMIT 1`,
-      [tokenHash]
-    ) as [any[], any];
-
-    if (existing.length > 0) {
-      res.status(400).json({ success: false, error: "Token already used" });
-      return;
-    }
-
+    // ── The token is checked before it is looked up ──────────────────
+    //
+    // The order used to be the other way round: a SELECT for "has this
+    // token been used" came first, and the signature was verified after
+    // it. A token that was never valid still got a row, and the answer
+    // to "was this token used?" was given before the server had looked
+    // at the token at all.
     let userId: string;
     try { userId = verifyResetToken(token); }
     catch (err: unknown) {
@@ -582,13 +576,42 @@ router.put("/reset-password", validate(ResetConfirmSchema),
       return;
     }
 
-    // Persist token consumption immediately with 15-minute expiration
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+
+    // ── The token is consumed with ONE statement ─────────────────────
+    //
+    // The check and the write used to be two statements: a SELECT that
+    // asked whether the token had been used, and then the INSERT that
+    // recorded it. Two presentations of the same token that arrived at
+    // the same moment both passed the SELECT, and both went on to
+    // change the password - the second one with whatever password the
+    // sender chose.
+    //
+    // INSERT IGNORE is the whole check: the row is inserted, or it is
+    // already there. The affected row count IS the decision, so two
+    // concurrent presentations cannot both win.
+    //
+    // The table has always been the record (the in-process set it
+    // replaced is gone - ASE-2026-021); this makes the claim it makes
+    // true under concurrency.
     const expiresAt = new Date(Date.now() + 15 * 60 * 1_000);
-    await pool.query(
-      `INSERT INTO used_reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)
-       ON DUPLICATE KEY UPDATE used_at = CURRENT_TIMESTAMP`,
+    const [consumed] = await pool.query(
+      `INSERT IGNORE INTO used_reset_tokens (token_hash, user_id, expires_at)
+       VALUES (?, ?, ?)`,
       [tokenHash, userId, expiresAt]
-    );
+    ) as [any, any];
+
+    if (consumed.affectedRows === 0) {
+      res.status(400).json({ success: false, error: "Token already used" });
+      return;
+    }
+
+    // The consumed rows are kept for as long as a token could still be
+    // presented, and no longer: the table is a replay ledger, not an
+    // archive. The cleanup runs on this path, which is rare enough.
+    await pool.query(
+      `DELETE FROM used_reset_tokens WHERE expires_at < NOW() LIMIT 100`
+    ).catch(() => { /* a full table must not fail a reset */ });
 
     const hash = await bcrypt.hash(new_password, 12);
     const [result] = await pool.query(

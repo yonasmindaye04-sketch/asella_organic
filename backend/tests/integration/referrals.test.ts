@@ -25,7 +25,18 @@ const staffForAffiliateId = crypto.randomUUID();
 // middleware/2fa.ts applies in production, so a secret that works here is a
 // secret the real 2FA path would accept.
 const TWO_FA_SECRET = generateSecret();
-let testTwoFa: string;
+/**
+ * A TOTP code for the current time step.
+ *
+ * The code is produced on demand rather than once in beforeAll: a TOTP
+ * code belongs to a 30 second step, and a code generated at the start of
+ * a slow run stops being accepted once the run crosses the boundary into
+ * the next step - which showed up as a 401 where the route should have
+ * answered 200.
+ */
+function currentTwoFa(): string {
+  return generateSync({ secret: TWO_FA_SECRET });
+}
 
 // Track created entities for cleanup
 let createdAffiliateId: string;
@@ -68,7 +79,6 @@ beforeAll(async () => {
   );
   // otplib v13's functional API returns the 6-digit token as a plain string;
   // there is no .token property. tests/unit/2fa.test.ts already does this.
-  testTwoFa = generateSync({ secret: TWO_FA_SECRET });
 
   const [adminRes, empRes] = await Promise.all([
     request(app).post("/api/auth/login").send({ email: "ref_admin@test.com", password: "RefTest123!" }),
@@ -345,7 +355,7 @@ describe("PATCH /api/referrals/commissions/:id/pay", () => {
     const res = await request(app)
       .patch(`/api/referrals/commissions/${createdCommissionId}/pay`)
       .set("Authorization", `Bearer ${adminToken}`)
-      .set("x-2fa-token", testTwoFa);
+      .set("x-2fa-token", currentTwoFa());
     expect(res.status).toBe(200);
     expect(res.body.data.status).toBe("paid");
     expect(res.body.data.paid_at).toBeDefined();
@@ -365,7 +375,7 @@ describe("PATCH /api/referrals/commissions/:id/pay", () => {
     const res = await request(app)
       .patch(`/api/referrals/commissions/${createdCommissionId}/pay`)
       .set("Authorization", `Bearer ${adminToken}`)
-      .set("x-2fa-token", testTwoFa);
+      .set("x-2fa-token", currentTwoFa());
     expect(res.status).toBe(409);
   });
 
@@ -373,7 +383,7 @@ describe("PATCH /api/referrals/commissions/:id/pay", () => {
     const res = await request(app)
       .patch(`/api/referrals/commissions/${crypto.randomUUID()}/pay`)
       .set("Authorization", `Bearer ${adminToken}`)
-      .set("x-2fa-token", testTwoFa);
+      .set("x-2fa-token", currentTwoFa());
     expect(res.status).toBe(404);
   });
 
@@ -395,7 +405,7 @@ describe("PATCH /api/referrals/commissions/:id/pay", () => {
     const res = await request(app)
       .patch(`/api/referrals/commissions/${commissionId}/pay`)
       .set("Authorization", `Bearer ${adminToken}`)
-      .set("x-2fa-token", testTwoFa);
+      .set("x-2fa-token", currentTwoFa());
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/not "Delivered"/);
@@ -432,7 +442,7 @@ describe("PATCH /api/referrals/commissions/:id/pay", () => {
     const res = await request(app)
       .patch(`/api/referrals/commissions/${commissionId}/pay`)
       .set("Authorization", `Bearer ${adminToken}`)
-      .set("x-2fa-token", testTwoFa);
+      .set("x-2fa-token", currentTwoFa());
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/reversed/i);
