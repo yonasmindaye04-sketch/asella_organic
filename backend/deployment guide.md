@@ -93,8 +93,13 @@ Everything we use, how to deploy it, how to check it worked, and what to do when
    ```bash
    source /home/asellafs/nodevenv/asella-monorepo/backend/24/bin/activate
    cd ~/asella-monorepo/backend
-   node migrate.cjs
+   node migrate.cjs --yes
    ```
+
+   The `--yes` is required on a production box: with `NODE_ENV=production`
+   `migrate.cjs` refuses to apply a pending schema change on its own, so it
+   stops and lists the files instead. The skipped fixtures below never count
+   as pending, so they never trigger that refusal on their own.
 
    `migrate.cjs` lives at `backend/` root, not in `dist/`, so upload it whenever
    `db/sql/` changes. In production it classifies pending files and:
