@@ -12,6 +12,7 @@
 import { Request, Response, NextFunction } from "express";
 import { verifySync } from "otplib";
 import pool from "../config/db.js";
+import { decryptSecret, TwoFaKeyConfigError } from "../lib/secretBox.js";
 
 export const require2FA = async (
   req:  Request,
@@ -64,7 +65,7 @@ export const require2FA = async (
       return;
     }
 
-    const result = verifySync({ token, secret: staff.two_factor_secret });
+    const result = verifySync({ token, secret: decryptSecret(staff.two_factor_secret) });
     if (!result.valid) {
       res.status(401).json({ success: false, error: "Invalid or expired 2FA token." });
       return;
@@ -72,6 +73,18 @@ export const require2FA = async (
 
     next();
   } catch (err) {
+    // The password was right but the seed could not be read - the
+    // encryption key is missing or does not match this row. That is a
+    // broken server, not a wrong code, and it must not read as one: the
+    // route stays closed.
+    if (err instanceof TwoFaKeyConfigError) {
+      console.error("[require2FA]", err.message);
+      res.status(503).json({
+        success: false,
+        error: "Two-factor verification is not available on this server.",
+      });
+      return;
+    }
     console.error("[require2FA]", err);
     res.status(500).json({ success: false, error: "Internal server error during 2FA verification." });
   }

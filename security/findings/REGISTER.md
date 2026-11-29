@@ -67,16 +67,16 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty-one findings have been fixed
+**Status since that run (2026-11-28).** Twenty-two findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
--009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -022, -023,
--024 and -025. The pull request each fix landed in, and the regression test
+-009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -022,
+-023, -024 and -025. The pull request each fix landed in, and the regression test
 that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
 credentials that are in the git history and then rewrite it). The Low findings
-ASE-2026-020, -021, -026, -027 and -028 are open as well.
+ASE-2026-021, -026, -027 and -028 are open as well.
 
 ---
 
@@ -87,7 +87,6 @@ ASE-2026-020, -021, -026, -027 and -028 are open as well.
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
-| ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | ASE-SC-14 | Engineering | 90 days | Open |
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | ASE-MAN-07 | Engineering | 90 days | Open |
 | ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | ASE-SESS-02, ASE-SESS-21 | Engineering | 90 days | Open |
 | ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | ASE-EXPO-02 | Engineering | 90 days | Open |
@@ -127,6 +126,7 @@ ASE-2026-020, -021, -026, -027 and -028 are open as well.
 | ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 | ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | PR #12 - 2026-11-30 | PR #12 - `backend/tests/integration/affiliate-login.test.ts` (7 cases), `frontend/tests/services/affiliateLogin.test.ts` (4 cases) |
+| ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | PR #13 - 2026-11-30 | PR #13 - `backend/tests/unit/secret-box.test.ts` (14 cases), `backend/tests/integration/two-fa-encryption.test.ts` (7 cases) |
 
 ---
 
@@ -376,6 +376,48 @@ check runs several rounds before reporting.
 running the handler, and treat a conflict as "already in flight".
 
 **Regression test:** ASE-BUSL-19.
+
+---
+
+### ASE-2026-020 — The two-factor seeds are stored in plaintext
+
+**Severity:** Low · **Status:** Fixed
+
+**Fixed in:** PR #13 (2026-11-30). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
+
+The shared secret of a TOTP enrolment — the `two_factor_secret` column of
+`staff_users` — was written to the database in the clear.
+
+**Impact:** the seed IS the second factor. Whoever can read it can generate the
+codes, so it does not take a stolen authenticator to take over an enrolled
+account: a database dump, a backup, a replica, or a read-only mistake is
+enough. The control that was supposed to stop an attacker who had the
+password did not survive the database boundary.
+
+**Fix:** the seed is encrypted with AES-256-GCM before it is written, under a
+key that lives in the environment and not in the database
+(`TWO_FA_ENCRYPTION_KEY`, 32 bytes). There is no default and no fallback —
+a hard-coded key would protect exactly as much as the plaintext did. GCM is
+authenticated, so a ciphertext that was edited in the database does not
+decrypt, it raises; a wrong key raises as well. The stored value carries an
+`enc:v1:` marker so the format is recognisable without guessing.
+
+Two things are deliberate:
+
+  - A seed **without** the marker is still read as-is. Every seed written
+    before this change keeps working, so a deployment that has not been
+    re-encrypted yet is not locked out of the routes that demand a second
+    factor.
+  - The server re-encrypts the old rows once, at boot. It only touches the
+    rows that are not encrypted yet, so it is safe to run again.
+
+Without the key the server says so plainly (503 on the two-factor routes and
+a warning at boot) rather than pretending a code was wrong. Losing the key
+means every enrolled device enrols again — that is the price of not keeping
+it next to the data.
+
+**Regression test:** ASE-SC-14.
 
 ---
 

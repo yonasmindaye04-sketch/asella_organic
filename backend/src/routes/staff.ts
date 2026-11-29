@@ -18,6 +18,7 @@ import { Router, Request, Response } from "express";
 import bcrypt         from "bcryptjs";
 import crypto         from "crypto";
 import { generateSecret, generateURI, verifySync } from "otplib";
+import { decryptSecret, encryptSecret, TwoFaKeyConfigError } from "../lib/secretBox.js";
 import qrcode         from "qrcode";
 import pool           from "../config/db.js";
 import { authenticate, authorise, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
@@ -1107,9 +1108,13 @@ router.post(
       const qrCodeData  = await qrcode.toDataURL(otpauthUrl);
 
       // Store secret (not yet enabled — enabled only after /2fa/verify)
+      //
+      // The seed is encrypted at rest (ASE-2026-020). It is the second
+      // factor: whoever can read it can generate the codes, so it never
+      // touches the database in the clear.
       await pool.query(
         `UPDATE staff_users SET two_factor_secret = ?, updated_at = NOW() WHERE id = ?`,
-        [secret, req.user!.id]
+        [encryptSecret(secret), req.user!.id]
       );
 
       log.info("2FA setup initiated", { userId: req.user!.id });
@@ -1122,6 +1127,14 @@ router.post(
         },
       });
     } catch (err) {
+      if (err instanceof TwoFaKeyConfigError) {
+        log.error("2FA setup failed", err.message);
+        res.status(503).json({
+          success: false,
+          error: "Two-factor setup is not available on this server.",
+        });
+        return;
+      }
       log.error("2FA setup failed", err);
       res.status(500).json({ success: false, error: "Internal server error" });
     }
@@ -1158,7 +1171,7 @@ router.post(
         return;
       }
 
-      const result = verifySync({ token, secret: staff.two_factor_secret });
+      const result = verifySync({ token, secret: decryptSecret(staff.two_factor_secret) });
       const isValid = result.valid;
       if (!isValid) {
         res.status(401).json({ success: false, error: "Invalid TOTP code. Please try again." });
@@ -1173,6 +1186,14 @@ router.post(
       log.info("2FA enabled", { userId: req.user!.id });
       res.json({ success: true, data: { message: "2FA has been enabled for your account." } });
     } catch (err) {
+      if (err instanceof TwoFaKeyConfigError) {
+        log.error("2FA verify failed", err.message);
+        res.status(503).json({
+          success: false,
+          error: "Two-factor verification is not available on this server.",
+        });
+        return;
+      }
       log.error("2FA verify failed", err);
       res.status(500).json({ success: false, error: "Internal server error" });
     }
