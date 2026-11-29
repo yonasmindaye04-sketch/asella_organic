@@ -184,9 +184,13 @@ async function runMigrations() {
       process.exit(1);
     }
 
-    if (pendingFiles.length > 0 && !isYes) {
+    // Only the migrations that would ACTUALLY be applied count here.
+    // The dangerous ones are blocked in every mode and are never
+    // recorded as applied, so they stay pending forever; counting them
+    // would make every production run abort before it did anything.
+    if (safeFiles.length > 0 && !isYes) {
       console.log("Pending migrations:");
-      pendingFiles.forEach(f => console.log("  " + f));
+      safeFiles.forEach(f => console.log("  " + f));
       console.error("Production requires --yes to apply pending migrations.");
       process.exit(1);
     }

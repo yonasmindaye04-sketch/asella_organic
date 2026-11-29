@@ -104,7 +104,7 @@ echo "$LOG_PREFIX Step 6/8: Running database migrations..."
 ssh -p "$SSH_PORT" "${SSH_USER}@${SSH_HOST}" "
   set -e
   cd '${REMOTE_DIR}/backend'
-  NODE_ENV=production node migrate.cjs
+  NODE_ENV=production node migrate.cjs --yes
 "
 echo "$LOG_PREFIX ✓ Migrations complete"
 
