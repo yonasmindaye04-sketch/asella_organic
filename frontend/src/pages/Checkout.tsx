@@ -21,6 +21,7 @@ import { Link } from 'react-router-dom';
 import { useProducts } from '../hooks/useProducts';
 import { useToast } from '../components/ui/ToastProvider';
 import { resolveProductImage } from '../utils/image';
+import { isInStock } from '../utils/stock';
 import Header from '../components/storefront/Header';
 import Footer from '../components/storefront/Footer';
 import { OptimizedImage } from '../components/ui/OptimizedImage';
@@ -106,18 +107,16 @@ const Checkout: React.FC = () => {
           return null;
         }
         const livePrice = Number(live.price);
-        const liveStock = Number(live.inventory_quantity ?? 999);
-        if (liveStock <= 0) {
+        // The public catalogue answers with a boolean, not the exact
+        // quantity: the cart can tell whether the item is available at
+        // all, and the server checks the quantity when the order is
+        // placed.
+        if (!isInStock(live)) {
           changed = true;
           notices.push(`${item.name} (${item.package_size}) is currently out of stock and was removed.`);
           return null;
         }
-        let nextQty = item.quantity;
-        if (item.quantity > liveStock) {
-          changed = true;
-          nextQty = liveStock;
-          notices.push(`${item.name} quantity adjusted to available stock (${liveStock}).`);
-        }
+        const nextQty = item.quantity;
         if (livePrice !== item.unit_price) {
           changed = true;
           notices.push(`${item.name} price updated to ETB ${livePrice}.`);

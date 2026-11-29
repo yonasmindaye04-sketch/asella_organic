@@ -5,6 +5,7 @@
 
 import type { GroupedProduct } from '../../hooks/useProducts';
 import { resolveProductImage } from '../../utils/image';
+import { isInStock } from '../../utils/stock';
 import { formatEtb } from './types';
 import { useMiniAppI18n } from './MiniAppI18n';
 
@@ -26,7 +27,7 @@ export function DetailView({
   const activeVariant =
     product.variants.find((v) => v.id === selectedVariantId) ?? product.variants[0];
   const imageUrl = resolveProductImage(product.image_url, product.name);
-  const inStock = (activeVariant?.inventory_quantity ?? 0) > 0;
+  const inStock = isInStock(activeVariant);
 
   const { t } = useMiniAppI18n(); 
   return (

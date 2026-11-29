@@ -30,6 +30,7 @@ import { mirrorDeliveryAssignmentToSheets, mirrorOrderStatusToSheets } from "../
 import { validateTelegramInitData } from "../lib/telegram-auth.js";
 import { authenticate, authorise } from "../middleware/auth.js";
 import { orderRateLimit } from "../middleware/rateLimit.js";
+import { logAndSafeMessage, logAndGenericMessage } from "../lib/safeError.js";
 
 const router = Router();
 
@@ -462,7 +463,14 @@ async function submitInteractiveOrder(chatId: number, state: ConvState): Promise
       `*Order Placed*\n\nYour order *${created.id}* has been received.\nTotal: ETB ${created.total.toLocaleString()}\n\nWe will update you here when the status changes.`
     );
   } catch (err: any) {
-    await sendSimpleMessage(chatId, `Could not create that order: ${err.message}`);
+    // The chat is read by the customer and by the staff group, so the
+    // real error — a driver error, for instance — must not be written
+    // into it. It is logged instead.
+    logAndGenericMessage(undefined, err, "telegram order creation");
+    await sendSimpleMessage(
+      chatId,
+      "Could not create that order. Please try again, or contact us if it keeps happening."
+    );
   }
 }
 
@@ -1667,7 +1675,11 @@ async function handleMessage(message: any): Promise<void> {
           `Thank you ${order.customer_name}. Your order *${created.id}* has been received.\nTotal: ETB ${created.total.toLocaleString()}.\nWe will message you here when the status changes.`
         );
       } catch (err: any) {
-        await sendSimpleMessage(chatId, `I could not create that order: ${err.message}\n\n${ORDER_HELP}`);
+        logAndGenericMessage(undefined, err, "telegram order creation");
+        await sendSimpleMessage(
+          chatId,
+          `I could not create that order. Please try again.\n\n${ORDER_HELP}`
+        );
       }
       return;
     }
@@ -1808,7 +1820,10 @@ router.get("/set-webhook", authenticate, authorise("admin"), async (req: Request
       res.status(500).json({ success: false, error: data.description, webhookUrl });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to set webhook"),
+    });
   }
 });
 
@@ -1865,7 +1880,10 @@ router.post("/validate-init-data", async (req: Request, res: Response): Promise<
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to validate Telegram user" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to validate Telegram user"),
+    });
   }
 });
 
@@ -2050,7 +2068,10 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
       res.status(400).json({ success: false, error: err.message });
       return;
     }
-    res.status(500).json({ success: false, error: err.message || "Failed to create order" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to create order"),
+    });
   }
 });
 
@@ -2151,7 +2172,10 @@ router.get("/my-orders", async (req: Request, res: Response): Promise<void> => {
       meta: { total, page, limit, pages: Math.ceil(total / limit) },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to retrieve orders" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to retrieve orders"),
+    });
   }
 });
 
@@ -2234,7 +2258,10 @@ router.get("/profile", async (req: Request, res: Response): Promise<void> => {
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to load profile" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to load profile"),
+    });
   }
 });
 
@@ -2287,7 +2314,10 @@ router.put("/profile", async (req: Request, res: Response): Promise<void> => {
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to update profile" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to update profile"),
+    });
   }
 });
 
@@ -2322,7 +2352,10 @@ router.get("/state", async (req: Request, res: Response): Promise<void> => {
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to load state" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to load state"),
+    });
   }
 });
 
@@ -2381,7 +2414,10 @@ router.put("/state", async (req: Request, res: Response): Promise<void> => {
       data: { chat_id: chatId, cart: safeCart, preferences },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to save state" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to save state"),
+    });
   }
 });
 
@@ -2398,7 +2434,10 @@ router.delete("/state", async (req: Request, res: Response): Promise<void> => {
 
     res.json({ success: true, data: { chat_id: auth.chatId, cart: [] } });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to clear state" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to clear state"),
+    });
   }
 });
 
@@ -2468,7 +2507,10 @@ router.get("/notifications", async (req: Request, res: Response): Promise<void> 
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to load notifications" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to load notifications"),
+    });
   }
 });
 
@@ -2499,7 +2541,10 @@ router.post("/notifications/read", async (req: Request, res: Response): Promise<
 
     res.json({ success: true, data: { chat_id: chatId, unread: 0 } });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to update notifications" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to update notifications"),
+    });
   }
 });
 
@@ -2516,13 +2561,16 @@ router.get("/notifications/unread-count", async (req: Request, res: Response): P
 
     res.json({ success: true, data: { unread: Number(rows[0]?.unread ?? 0) } });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to load unread count" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to load unread count"),
+    });
   }
 });
 
 // POST /api/telegram/set-menu-button — Sets the chat menu button in Telegram
 // Gated: repoints every customer's Store button at an attacker-chosen URL.
-router.post("/set-menu-button", authenticate, authorise("admin"), async (_req: Request, res: Response): Promise<void> => {
+router.post("/set-menu-button", authenticate, authorise("admin"), async (req: Request, res: Response): Promise<void> => {
   try {
     const storeUrl = getStoreUrl();
     const result = await setChatMenuButton(storeUrl, "Store");
@@ -2533,12 +2581,15 @@ router.post("/set-menu-button", authenticate, authorise("admin"), async (_req: R
       res.status(500).json({ success: false, error: result?.description || "Failed to set menu button", storeUrl });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Error setting menu button" });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Error setting menu button"),
+    });
   }
 });
 
 // GET /api/telegram/health — Bot health & webhook diagnostics
-router.get("/health", async (_req: Request, res: Response): Promise<void> => {
+router.get("/health", async (req: Request, res: Response): Promise<void> => {
   try {
     const me = await getBotMe();
     const webhookInfo = await getWebhookInfo();
@@ -2561,14 +2612,14 @@ router.get("/health", async (_req: Request, res: Response): Promise<void> => {
   } catch (err: any) {
     res.status(503).json({
       status: "error",
-      error: err.message || "Bot health check failed",
+      error: logAndSafeMessage(req, err, "Bot health check failed"),
       timestamp: new Date().toISOString(),
     });
   }
 });
 
 // GET /api/telegram/info — Bot metadata
-router.get("/info", authenticate, authorise("admin", "manager"), async (_req: Request, res: Response): Promise<void> => {
+router.get("/info", authenticate, authorise("admin", "manager"), async (req: Request, res: Response): Promise<void> => {
   try {
     const me = await getBotMe();
     if (!me || !me.ok) {
@@ -2577,7 +2628,10 @@ router.get("/info", authenticate, authorise("admin", "manager"), async (_req: Re
     }
     res.json({ success: true, data: me.result });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to fetch bot info"),
+    });
   }
 });
 
@@ -2595,7 +2649,10 @@ router.post("/set-webhook", authenticate, authorise("admin"), async (req: Reques
       res.status(500).json({ success: false, error: result?.description || "Failed to set webhook", result });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to set webhook"),
+    });
   }
 });
 
@@ -2611,13 +2668,16 @@ router.post("/delete-webhook", authenticate, authorise("admin"), async (req: Req
       res.status(500).json({ success: false, error: result?.description || "Failed to delete webhook", result });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to delete webhook"),
+    });
   }
 });
 
 // POST /api/telegram/configure-bot — Triggers full bot synchronization
 // Gated: mutates bot-global state (commands, description, menu button).
-router.post("/configure-bot", authenticate, authorise("admin"), async (_req: Request, res: Response): Promise<void> => {
+router.post("/configure-bot", authenticate, authorise("admin"), async (req: Request, res: Response): Promise<void> => {
   try {
     const success = await initBotConfiguration();
     if (success) {
@@ -2626,7 +2686,10 @@ router.post("/configure-bot", authenticate, authorise("admin"), async (_req: Req
       res.status(500).json({ success: false, error: "Bot synchronization failed. Check logs and TELEGRAM_BOT_TOKEN." });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to configure the bot"),
+    });
   }
 });
 
@@ -2648,7 +2711,10 @@ router.post("/send-push", authenticate, authorise("admin"), async (req: Request,
       res.status(500).json({ success: false, error: "Failed to deliver Telegram push message" });
     }
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({
+      success: false,
+      error: logAndSafeMessage(req, err, "Failed to deliver Telegram push message"),
+    });
   }
 });
 

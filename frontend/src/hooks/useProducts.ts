@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { api } from '../services/api';
 
+export type { StockLike } from '../utils/stock';
+
 export interface Product {
   id: string;
   product_group_id?: string | null;
@@ -12,7 +14,12 @@ export interface Product {
   image_url: string;
   featured: number;
   tag: string;
-  inventory_quantity: number;
+  /**
+   * The exact quantity on hand. Staff sessions see it; the public
+   * catalogue answers with `in_stock` instead.
+   */
+  inventory_quantity?: number | null;
+  in_stock?: boolean;
   low_stock_threshold?: number;
   active: number;
 }
@@ -22,7 +29,10 @@ export interface Variant {
   name?: string;
   package_size: string;
   price: string | number;
-  inventory_quantity: number;
+  /** Staff only — see Product.inventory_quantity. */
+  inventory_quantity?: number | null;
+  /** The answer the public catalogue gives to "can this be bought?". */
+  in_stock?: boolean;
   low_stock_threshold?: number;
   active: boolean | number;
 }

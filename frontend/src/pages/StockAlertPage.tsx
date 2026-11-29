@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useProducts } from '../hooks/useProducts';
 import { api } from '../services/api';
+import { stockLevel } from '../utils/stock';
 import DashboardLayout from '../layouts/DashboardLayout';
 
 interface Form {
@@ -70,7 +71,7 @@ export default function StockAlertPage() {
 
   const selectedProduct = products.find(p => p.id === form.product_id);
   const threshold = selectedProduct?.low_stock_threshold ?? 10;
-  const qty = selectedProduct?.inventory_quantity ?? 0;
+  const qty = stockLevel(selectedProduct) ?? 0;
 
   const stockBadgeColor =
     !selectedProduct             ? '' :
@@ -151,7 +152,7 @@ export default function StockAlertPage() {
                     ...f,
                     package_size: size,
                     product_id: variant?.id ?? '',
-                    stock_remaining: variant?.inventory_quantity ?? ''
+                    stock_remaining: stockLevel(variant) ?? ''
                   }));
                 }} 
                 className="w-full px-4 py-3 rounded-xl bg-white border border-[#d4ecd4] focus:outline-none focus:border-amber-400 focus:ring-1 focus:ring-amber-400 transition-all text-sm"

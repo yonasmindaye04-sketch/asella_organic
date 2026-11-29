@@ -6,6 +6,7 @@
 import { useMemo } from 'react';
 import type { GroupedProduct } from '../../hooks/useProducts';
 import { resolveProductImage } from '../../utils/image';
+import { isInStock } from '../../utils/stock';
 import { STORE_CATEGORIES, selectDefaultVariant } from './StoreTab';
 import { formatEtb } from './types';
 import { useMiniAppI18n } from './MiniAppI18n';
@@ -32,13 +33,16 @@ export function DiscoverTab({ products, onOpenProduct, onBrowseCategory }: Disco
     [products]
   );
 
+  // The catalogue answers with a boolean for callers who are not staff,
+  // so "popular by stock" is what is available, not how much of it there
+  // is. The exact quantity is not public information.
   const popularByStock = useMemo(
     () =>
       [...products]
         .sort(
           (a, b) =>
-            b.variants.reduce((sum, v) => sum + v.inventory_quantity, 0) -
-            a.variants.reduce((sum, v) => sum + v.inventory_quantity, 0)
+            b.variants.filter((v) => isInStock(v)).length -
+            a.variants.filter((v) => isInStock(v)).length
         )
         .slice(0, 3),
     [products]

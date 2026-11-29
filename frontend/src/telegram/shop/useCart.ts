@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { GroupedProduct, Variant } from '../../hooks/useProducts';
 import { resolveProductImage } from '../../utils/image';
+import { stockLevel } from '../../utils/stock';
 import type { CartItem } from './types';
 
 const STORAGE_KEY = 'asella_tma_cart';
@@ -71,7 +72,11 @@ export function useCart({ onHaptic, onNotify }: UseCartOptions = {}): UseCartRet
       setCart((prev) => {
         const existing = prev.find((item) => item.productId === variant.id);
         if (existing) {
-          if (existing.quantity >= variant.inventory_quantity) {
+          // The exact quantity is not public information, so the cart
+          // cannot cap the quantity itself. The server refuses an order
+          // that asks for more than there is.
+          const available = stockLevel(variant);
+          if (available !== null && existing.quantity >= available) {
             onNotify?.('warning');
             return prev;
           }

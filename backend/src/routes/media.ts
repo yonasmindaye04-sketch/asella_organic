@@ -17,7 +17,7 @@
  * Uploads go to Cloudinary (see routes/upload.ts for the equivalent product
  * image path), so swapping a hero image never requires a redeploy.
  */
-import { Router, Request, Response, NextFunction } from "express";
+import { Router, Request, Response } from "express";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
 
@@ -27,6 +27,7 @@ import { authenticate, authorise } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { createLogger } from "../lib/logger.js";
 import { UpdateAssetSchema, assetKeyShape } from "../schemas/index.js";
+import { mapUploadErrors } from "../middleware/uploadError.js";
 
 const router = Router();
 
@@ -40,24 +41,15 @@ const upload = multer({
 });
 
 /**
- * Wraps a multer middleware so its errors become a clean 400 instead of
+ * Wraps a multer middleware so its errors become a clean 4xx instead of
  * falling through to Express's default handler as a 500. Without this an
  * oversized upload reports "Internal server error" and a client bug looks
  * like a server fault.
  */
-function uploadSingleImage(req: Request, res: Response, next: NextFunction): void {
-  upload.single("image")(req, res, (err: unknown) => {
-    if (err instanceof multer.MulterError) {
-      const message =
-        err.code === "LIMIT_FILE_SIZE"
-          ? `Image is larger than ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB`
-          : "Invalid upload";
-      res.status(400).json({ success: false, error: message });
-      return;
-    }
-    next(err);
-  });
-}
+const uploadSingleImage = mapUploadErrors(upload.single("image"), {
+  maxBytes: MAX_UPLOAD_BYTES,
+  field:    "image",
+});
 
 /** Validates the :key path param once so every handler can assume it is safe. */
 function parseAssetKey(req: Request, res: Response): string | null {

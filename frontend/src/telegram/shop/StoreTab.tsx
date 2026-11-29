@@ -6,6 +6,7 @@
 import React, { useMemo } from 'react';
 import type { GroupedProduct, Variant } from '../../hooks/useProducts';
 import { resolveProductImage } from '../../utils/image';
+import { isInStock } from '../../utils/stock';
 import { formatEtb, type CartItem } from './types';
 import { useMiniAppI18n } from './MiniAppI18n';
 
@@ -68,7 +69,7 @@ const SORT_VALUES = Object.keys(SORT_KEYS) as SortKey[];
 
 export function selectDefaultVariant(product: GroupedProduct): Variant | undefined {
   return (
-    product.variants.find((v) => Number(v.active) !== 0 && v.inventory_quantity > 0) ??
+    product.variants.find((v) => Number(v.active) !== 0 && isInStock(v)) ??
     product.variants[0]
   );
 }
@@ -78,8 +79,15 @@ function variantPrice(product: GroupedProduct, variantId: string | undefined): n
   return Number(variant?.price ?? 0);
 }
 
-function totalStock(product: GroupedProduct): number {
-  return product.variants.reduce((sum, v) => sum + (Number(v.active) === 0 ? 0 : v.inventory_quantity), 0);
+/**
+ * Whether the product has anything that can be bought.
+ *
+ * The catalogue answers with a boolean for callers who are not staff, so
+ * this counts the variants that are in stock rather than adding up a
+ * quantity nobody is allowed to see.
+ */
+function hasStock(product: GroupedProduct): boolean {
+  return product.variants.some((v) => Number(v.active) !== 0 && isInStock(v));
 }
 
 export interface ProductGridProps {
@@ -109,7 +117,7 @@ export function ProductGrid({
         const variantId = selectedVariants[product.name] ?? product.variants[0]?.id;
         const activeVariant = product.variants.find((v) => v.id === variantId) ?? product.variants[0];
         const imageUrl = resolveProductImage(product.image_url, product.name);
-        const inStock = (activeVariant?.inventory_quantity ?? 0) > 0;
+        const inStock = isInStock(activeVariant);
         const cartItem = cart.find((item) => item.productId === activeVariant?.id);
         const isPopular = Boolean(product.featured);
 
@@ -399,7 +407,7 @@ export function useFilteredProducts(
 
     const filtered = products.filter((product) => {
       if (!category.matches(product)) return false;
-      if (inStockOnly && totalStock(product) <= 0) return false;
+      if (inStockOnly && !hasStock(product)) return false;
       if (!query) return true;
 
       return (

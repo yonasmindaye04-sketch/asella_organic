@@ -21,6 +21,7 @@ import { fileTypeFromBuffer } from "file-type";
 import pool from "../config/db.js";
 import { authenticate } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
+import { mapUploadErrors } from "../middleware/uploadError.js";
 import { CreateInternalMessageSchema, AddChannelMemberSchema, CreateChannelSchema } from "../schemas/index.js";
 import { createLogger } from "../lib/logger.js";
 
@@ -33,9 +34,10 @@ if (!fs.existsSync(MESSAGES_UPLOADS_DIR)) {
 }
 
 // 15 MB limit for chat media (photos, receipts, PDFs, documents)
+const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
 const messageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: MAX_MEDIA_BYTES },
 });
 
 export interface InternalChannel {
@@ -137,15 +139,10 @@ router.post(
   "/upload",
   authenticate,
   (req: Request, res: Response, next) => {
-    messageUpload.single("media")(req, res, (err: unknown) => {
-      if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-          res.status(400).json({ success: false, error: "File size exceeds the 15 MB limit." });
-          return;
-        }
-        res.status(400).json({ success: false, error: err.message });
-        return;
-      }
+    mapUploadErrors(messageUpload.single("media"), {
+      maxBytes: MAX_MEDIA_BYTES,
+      field:    "media",
+    })(req, res, (err: unknown) => {
       if (err) {
         res.status(400).json({ success: false, error: "Failed to upload file." });
         return;
