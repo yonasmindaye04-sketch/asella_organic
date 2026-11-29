@@ -9,6 +9,7 @@ import cron from "node-cron";
 import { sendMorningBriefing, initBotConfiguration } from "./lib/telegram.js";
 import { sendWeeklyAffiliateReports } from "./scripts/affiliate-report-cron.js";
 import { startSmsDispatcher, stopSmsDispatcher } from "./lib/smsQueue.js";
+import { reencryptPlaintextTwoFaSecrets } from "./lib/twoFaSecrets.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -19,6 +20,24 @@ const server = app.listen(PORT, "0.0.0.0", () => {
 
   // Asynchronously synchronize bot commands, descriptions, and menu button
   void initBotConfiguration();
+
+  // The two-factor seeds written before ASE-2026-020 are still in the
+  // clear. Rewrite them once, in the background: nobody is waiting on
+  // it, and a failure leaves the old (readable) rows in place.
+  void reencryptPlaintextTwoFaSecrets()
+    .then((result) => {
+      if (result.skipped) {
+        console.warn(
+          "[2fa] TWO_FA_ENCRYPTION_KEY is not set - the two-factor seeds are\n" +
+          "      stored in the clear. See security/findings/REGISTER.md ASE-2026-020.",
+        );
+      } else if (result.reencrypted > 0) {
+        console.log(`[2fa] re-encrypted ${result.reencrypted} two-factor secret(s)`);
+      }
+    })
+    .catch((err) => {
+      console.error("[2fa] could not re-encrypt the two-factor secrets:", err?.message ?? err);
+    });
 });
 
 // ── Graceful shutdown on SIGINT/SIGTERM/uncaughtException/unhandledRejection 

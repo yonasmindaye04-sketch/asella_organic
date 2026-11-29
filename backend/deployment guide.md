@@ -50,6 +50,7 @@ Everything we use, how to deploy it, how to check it worked, and what to do when
 - [ ] `package.json` changes noted (decides whether you need `npm install` on the server).
 - [ ] `backend/db/sql/` checked for **new** files. Any schema change ships as a new number, never as an edit to an already-applied file. If anything is new, `migrate.cjs` must be uploaded and run (step 4 in §4) and `migrations_log` verified afterwards.
 - [ ] `SMS_DISPATCH_ENABLED` considered before restart. It defaults to `"true"`, so a restart on a box holding a provider credential starts sending real, billed SMS with no operator action. Set `"false"` unless dispatching is intended.
+- [ ] `TWO_FA_ENCRYPTION_KEY` set in cPanel → Setup Node.js App: 32 bytes, 64 hex characters or base64, generated with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. It encrypts the two-factor seeds at rest. The server re-encrypts the seeds that are still in the clear on its next start - **losing this key makes every enrolled device enrol again**, so store it with the other secrets.
 - [ ] Both builds succeed locally:
   ```powershell
   cd <repo>\backend;  npm run build
