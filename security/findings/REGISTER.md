@@ -67,16 +67,16 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty-two findings have been fixed
+**Status since that run (2026-11-28).** Twenty-three findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
--009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -022,
--023, -024 and -025. The pull request each fix landed in, and the regression test
+-009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -021,
+-022, -023, -024 and -025. The pull request each fix landed in, and the regression test
 that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
 credentials that are in the git history and then rewrite it). The Low findings
-ASE-2026-021, -026, -027 and -028 are open as well.
+ASE-2026-026, -027 and -028 are open as well.
 
 ---
 
@@ -87,7 +87,6 @@ ASE-2026-021, -026, -027 and -028 are open as well.
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
-| ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | ASE-MAN-07 | Engineering | 90 days | Open |
 | ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | ASE-SESS-02, ASE-SESS-21 | Engineering | 90 days | Open |
 | ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | ASE-EXPO-02 | Engineering | 90 days | Open |
 
@@ -127,6 +126,7 @@ ASE-2026-021, -026, -027 and -028 are open as well.
 | ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | PR #12 - 2026-11-30 | PR #12 - `backend/tests/integration/affiliate-login.test.ts` (7 cases), `frontend/tests/services/affiliateLogin.test.ts` (4 cases) |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | PR #13 - 2026-11-30 | PR #13 - `backend/tests/unit/secret-box.test.ts` (14 cases), `backend/tests/integration/two-fa-encryption.test.ts` (7 cases) |
+| ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | already fixed in `2dc88ef` - verified 2026-11-30; hardened in PR #14 | PR #14 - `backend/tests/integration/password-reset.test.ts` (6 cases) |
 
 ---
 
@@ -376,6 +376,42 @@ check runs several rounds before reporting.
 running the handler, and treat a conflict as "already in flight".
 
 **Regression test:** ASE-BUSL-19.
+
+---
+
+### ASE-2026-021 — Password-reset "used token" tracking is in-process
+
+**Severity:** Low · **Status:** Fixed
+
+**Fixed in:** already fixed in `2dc88ef` (2026-10-29) — verified against
+`main` on 2026-11-30 — and hardened in PR #14 (2026-11-30). The regression
+test that covers it is listed in the "Fixed" table above.
+
+The register recorded that the record of the reset tokens that had already
+been used lived in the process: a `Set` that was emptied every twenty
+minutes. A token could therefore be presented again after a restart, and a
+token that was still inside its fifteen-minute life could be replayed
+whenever the sweep ran.
+
+**Corrected.** The premise was already stale when the verification run
+recorded it. Commit `2dc88ef` replaced the in-process set with the
+`used_reset_tokens` table on 2026-10-29 — a month before the run — so the
+tracking has been in the database ever since, and it is shared by every
+process behind the load balancer. There is no in-process copy of it left in
+the tree.
+
+**What PR #14 adds.** The record was in the right place, but it was written
+in two statements: a `SELECT` that asked whether the token had been used,
+and then an `INSERT` that recorded the use. Two presentations of the same
+token that arrived at the same moment could both pass the `SELECT`, and both
+went on to set a password — the second one with whatever password the
+sender chose. The token is now consumed with a single `INSERT IGNORE`, and
+the affected row count *is* the decision, so only one presentation can win.
+The signature is verified before the row is written as well, so a token that
+was never valid leaves nothing behind, and the expired rows are cleaned up
+on the way: the ledger is a replay record, not an archive.
+
+**Regression test:** ASE-MAN-07.
 
 ---
 
