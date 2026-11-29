@@ -67,16 +67,16 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty-three findings have been fixed
+**Status since that run (2026-11-28).** Twenty-five findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
 -009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -021,
--022, -023, -024 and -025. The pull request each fix landed in, and the regression test
+-022, -023, -024, -027 and -028. The pull request each fix landed in, and the regression test
 that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
-credentials that are in the git history and then rewrite it). The Low findings
-ASE-2026-026, -027 and -028 are open as well.
+credentials that are in the git history and then rewrite it). The Low finding
+ASE-2026-026 is open as well.
 
 ---
 
@@ -87,8 +87,6 @@ ASE-2026-026, -027 and -028 are open as well.
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
-| ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | ASE-SESS-02, ASE-SESS-21 | Engineering | 90 days | Open |
-| ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | ASE-EXPO-02 | Engineering | 90 days | Open |
 
 ---
 
@@ -127,6 +125,8 @@ ASE-2026-026, -027 and -028 are open as well.
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | PR #12 - 2026-11-30 | PR #12 - `backend/tests/integration/affiliate-login.test.ts` (7 cases), `frontend/tests/services/affiliateLogin.test.ts` (4 cases) |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | PR #13 - 2026-11-30 | PR #13 - `backend/tests/unit/secret-box.test.ts` (14 cases), `backend/tests/integration/two-fa-encryption.test.ts` (7 cases) |
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | already fixed in `2dc88ef` - verified 2026-11-30; hardened in PR #14 | PR #14 - `backend/tests/integration/password-reset.test.ts` (6 cases) |
+| ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | PR #15 - 2026-11-30 | PR #15 - `backend/tests/integration/token-audience.test.ts` (6 cases) |
+| ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | PR #15 - 2026-11-30 | PR #15 - `backend/tests/unit/spa-routes.test.ts` (6 cases), `backend/tests/integration/spa-fallback.test.ts` (4 cases) |
 
 ---
 
@@ -763,18 +763,29 @@ alternative but does not solve the underlying misuse of the key.
 
 ### ASE-2026-027 — Access tokens carry no issuer or audience
 
-**Severity:** Low · **Status:** Open
+**Severity:** Low · **Status:** Fixed
 
-Issued access tokens contain `id`, `username`, `role`, `jti`, `iat`, and
-`exp`, but no `iss` or `aud` claim, and `authenticate()` does not check for
-them.
+**Fixed in:** PR #15 (2026-11-30). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
 
-**Impact:** a token minted by another environment that shares the secret is
-accepted, and a token issued for one audience works everywhere that secret is
-used.
+An access token carried `id`, `username`, `role`, `jti`, `iat` and `exp` — and
+nothing that said which environment minted it or what it was minted for.
 
-**Fix:** set `iss` and `aud` when issuing, and verify both in
-`authenticate()`.
+**Impact:** a signature only proves that the holder of the signing secret made
+the token. A token minted by another environment that shares the secret was
+accepted here, and a token issued for one audience worked at every place that
+secret was used. The two claims are what say "this token is for *this*
+application, in *this* environment".
+
+**Fix:** every access token now carries `iss` (who minted it) and `aud` (what
+it is for), and the session resolver refuses a token whose claims do not match
+the server's own. The values come from `JWT_ISSUER` and `JWT_AUDIENCE`, so
+every environment can name itself; a staging token is then refused by
+production even when the two share a signing secret.
+
+A token without the claims is refused as well. It was minted before this
+change, and the client recovers from that silently: the refresh call the
+frontend already makes on a 401 hands out a token that carries them.
 
 **Regression test:** ASE-SESS-02, ASE-SESS-21.
 
@@ -782,17 +793,24 @@ used.
 
 ### ASE-2026-028 — Unknown routes fall back to the SPA shell
 
-**Severity:** Low · **Status:** Open
+**Severity:** Low · **Status:** Fixed
 
-Any unmatched path returns the SPA `index.html` with a 200.
+**Fixed in:** PR #15 (2026-11-30). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
 
-**Impact:** scanners cannot distinguish a missing route from a page, and
-crawlers index the fallback. On its own this leaks nothing, but it is the
-reason the exposure checks need to compare against the served shell before
-reporting an exposure.
+Any unmatched path was answered with the frontend's `index.html` and a 200.
 
-**Fix:** serve the shell only for paths that look like application routes,
-and return 404 for paths that do not.
+**Impact:** to a scanner a path that does not exist and a page that does were
+the same thing, and a crawler indexed the fallback. On its own this leaks
+nothing, but it is the reason the exposure checks have to compare every
+response against the shell the server serves before they can report an
+exposure — which makes a real exposure harder to see.
+
+**Fix:** the shell is served only for the routes the frontend actually has,
+and everything else falls through to the 404 handler. The list lives in
+`backend/src/lib/spaRoutes.ts` and a test reads `frontend/src/App.tsx` and
+fails when the two drift apart, so a new page cannot quietly become a 404 and
+a removed page cannot quietly stay one.
 
 **Regression test:** ASE-EXPO-02.
 
