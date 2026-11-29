@@ -10,9 +10,9 @@
  */
 
 import { Request, Response, NextFunction } from "express";
-import { verifySync } from "otplib";
 import pool from "../config/db.js";
 import { decryptSecret, TwoFaKeyConfigError } from "../lib/secretBox.js";
+import { verifyTotp } from "../lib/totp.js";
 
 export const require2FA = async (
   req:  Request,
@@ -65,8 +65,7 @@ export const require2FA = async (
       return;
     }
 
-    const result = verifySync({ token, secret: decryptSecret(staff.two_factor_secret) });
-    if (!result.valid) {
+    if (!verifyTotp(token, decryptSecret(staff.two_factor_secret))) {
       res.status(401).json({ success: false, error: "Invalid or expired 2FA token." });
       return;
     }

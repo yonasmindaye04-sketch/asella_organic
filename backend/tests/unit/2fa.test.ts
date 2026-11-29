@@ -84,6 +84,33 @@ describe("require2FA middleware", () => {
     expect(res.body.error).toContain("Invalid or expired 2FA token");
   });
 
+  it("accepts a code minted in the neighbouring step", async () => {
+    // The phone that produces the code and the server that checks it keep
+    // their own clocks. A code minted just before a step boundary reaches
+    // the server just after it, and that must not read as a wrong code.
+    mockUserId = testUserId;
+    const previousStep = generateSync({
+      secret,
+      epoch: Math.floor(Date.now() / 1000) - 30,
+    });
+
+    const res = await request(app)
+      .post("/test-2fa")
+      .set("x-2fa-token", previousStep);
+
+    expect(res.status).toBe(200);
+  });
+
+  it("answers 401 for a malformed token instead of a server error", async () => {
+    mockUserId = testUserId;
+    const res = await request(app)
+      .post("/test-2fa")
+      .set("x-2fa-token", "abcdef");
+
+    expect(res.status).toBe(401);
+    expect(res.body.error).toContain("Invalid or expired 2FA token");
+  });
+
   it("calls next() for valid token", async () => {
     mockUserId = testUserId;
     const validToken = generateSync({ secret });
