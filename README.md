@@ -39,6 +39,7 @@ Configure environment variables in **cPanel -> Setup Node.js App** (not in `.env
 - `ALLOWED_ORIGINS`: Comma-separated list of allowed origins (e.g. `https://www.asellaorganic.com,https://asellaorganic.com`).
 - `JWT_SECRET`: Minimum 32-character cryptographically secure random string.
 - `TWO_FA_ENCRYPTION_KEY`: 32 bytes (64 hex characters or base64). Encrypts the two-factor seeds at rest. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. Losing it means every enrolled device must enrol again.
+- `JWT_ISSUER` / `JWT_AUDIENCE`: who minted an access token and what it is for. Give every environment its own pair, so a staging token cannot open a production door.
 - `TELEGRAM_BOT_TOKEN`: Production Telegram bot token from BotFather.
 - `TELEGRAM_WEBHOOK_SECRET`: Secret token used to authenticate Telegram webhook payloads.
 - `CLOUDINARY_URL` / Cloudinary credentials: Required for product photography and receipt uploads.

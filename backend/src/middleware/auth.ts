@@ -20,7 +20,7 @@ import { Request, Response, NextFunction } from "express";
 import pool   from "../config/db.js";
 import crypto from "crypto";
 import { LRUCache } from "lru-cache";
-import { signJwt, verifyJwt } from "../config/jwtSecret.js";
+import { signJwt, verifyJwt, resolveTokenAudience } from "../config/jwtSecret.js";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -29,6 +29,18 @@ export interface TokenPayload {
   username: string;
   role:     "admin" | "manager" | "employee" | "affiliate" | "delivery" | "vendor" | "call_center" | "store_manager" | "tech_support";
   jti:      string;
+  /**
+   * Who minted the token (ASE-2026-027).
+   *
+   * Optional only for the reading: a token minted before this change
+   * carries no `iss`, and it is refused for that reason alone - see
+   * resolveSession().
+   */
+  iss?:     string;
+  /**
+   * What the token is for (ASE-2026-027).
+   */
+  aud?:     string | string[];
   /**
    * The session epoch of the account when this token was minted.
    *
@@ -173,6 +185,34 @@ async function resolveSession(token: string): Promise<SessionResolution> {
         ? "Session expired. Please log in again."
         : "Invalid token.";
     return { ok: false, status: 401, error: message };
+  }
+
+  // ── Who minted this token, and what is it for? (ASE-2026-027) ─────
+  //
+  // A signature only proves that the holder of the signing secret
+  // minted the token. It says nothing about WHERE it was minted or
+  // WHAT it was minted for, so a token from another environment that
+  // shares the secret worked here, and a token issued for one audience
+  // worked at every place that secret is used.
+  //
+  // The claims are checked, not just read. A token without them is
+  // refused as well: it was minted before the claims existed, and the
+  // client recovers silently - the refresh call the frontend already
+  // makes on a 401 hands out a token that carries them.
+  const { issuer, audience } = resolveTokenAudience();
+
+  if (payload.iss !== issuer) {
+    return { ok: false, status: 401, error: "Invalid token." };
+  }
+
+  const audiences = Array.isArray(payload.aud)
+    ? payload.aud
+    : typeof payload.aud === "string"
+      ? [payload.aud]
+      : [];
+
+  if (!audiences.includes(audience)) {
+    return { ok: false, status: 401, error: "Invalid token." };
   }
 
   // Check session blocklist (revoked on logout)
@@ -372,8 +412,16 @@ export function issueToken(
 export function issueTokens(
   payload: SessionClaims
 ): { accessToken: string; refreshToken: string; jti: string } {
-  const jti          = crypto.randomBytes(16).toString("hex");
-  const accessToken  = signJwt({ ...payload, jti }, { expiresIn: "1h" } as any);
+  const jti         = crypto.randomBytes(16).toString("hex");
+  const { issuer, audience } = resolveTokenAudience();
+
+  // The token says who minted it and what it is for (ASE-2026-027). A
+  // token without those claims works anywhere the secret does, which is
+  // exactly what the claims are there to prevent.
+  const accessToken  = signJwt(
+    { ...payload, jti, iss: issuer, aud: audience },
+    { expiresIn: "1h" } as any,
+  );
   const refreshToken = crypto.randomBytes(40).toString("hex");
   return { accessToken, refreshToken, jti };
 }

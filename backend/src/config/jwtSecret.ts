@@ -223,6 +223,40 @@ export function verifyJwt<T = jwt.JwtPayload>(
   }
 }
 
+// ── Issuer and audience ───────────────────────────────────────────────────
+
+/**
+ * The `iss` and `aud` claims carried by an access token (ASE-2026-027).
+ *
+ * A token says who signed it (`iss`) and what it is for (`aud`). Without
+ * those two claims a token minted by another environment that happens to
+ * share the signing secret is accepted here, and a token minted for one
+ * audience works at every place that secret is used.
+ *
+ * The values are per environment. They are configurable because that is
+ * the only way they can differ: an operator that runs a staging copy
+ * gives it its own issuer and audience, and a token from staging is then
+ * refused by production even if the two share a secret.
+ */
+export interface TokenAudience {
+  /** Who minted the token. */
+  issuer: string;
+  /** What the token is for. */
+  audience: string;
+}
+
+/** The issuer used when the environment names none. */
+export const DEFAULT_TOKEN_ISSUER = "asella-organic";
+
+/** The audience used when the environment names none. */
+export const DEFAULT_TOKEN_AUDIENCE = "asella-organic-api";
+
+export function resolveTokenAudience(source: NodeJS.ProcessEnv = process.env): TokenAudience {
+  const issuer   = (source.JWT_ISSUER   ?? "").trim() || DEFAULT_TOKEN_ISSUER;
+  const audience = (source.JWT_AUDIENCE ?? "").trim() || DEFAULT_TOKEN_AUDIENCE;
+  return { issuer, audience };
+}
+
 // ── Operator-facing messaging ──────────────────────────────────────────────
 
 /**
