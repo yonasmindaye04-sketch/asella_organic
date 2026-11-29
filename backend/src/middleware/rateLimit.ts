@@ -182,6 +182,14 @@ function getRateLimitKey(req: Request, perUser: boolean): string {
 
 const generalCache = makeCache(60 * 1_000);
 const loginCache   = makeCache(5 * 60 * 1_000);
+/**
+ * The affiliate portal has its own login bucket (ASE-2026-019).
+ *
+ * It is a separate door: the affiliate accounts and the staff accounts
+ * are different populations, and a shared bucket would let a run of
+ * guesses against one of them spend the budget of the other.
+ */
+const affiliateLoginCache = makeCache(5 * 60 * 1_000);
 const orderCache   = makeCache(5 * 60 * 1_000);  // 5 minutes for order creation
 
 export async function generalRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -195,6 +203,15 @@ export async function generalRateLimit(req: Request, res: Response, next: NextFu
 
 export async function loginRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
   const allowed = await check(loginCache, "login", getRateLimitKey(req, false), 10, 5 * 60 * 1_000);
+  if (!allowed) {
+    res.status(429).json({ success: false, error: "Too many login attempts. Wait 5 minutes." });
+    return;
+  }
+  next();
+}
+
+export async function affiliateLoginRateLimit(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const allowed = await check(affiliateLoginCache, "affiliate-login", getRateLimitKey(req, false), 10, 5 * 60 * 1_000);
   if (!allowed) {
     res.status(429).json({ success: false, error: "Too many login attempts. Wait 5 minutes." });
     return;
