@@ -22,6 +22,7 @@ import { useProducts } from '../hooks/useProducts';
 import { useToast } from '../components/ui/ToastProvider';
 import { resolveProductImage } from '../utils/image';
 import { isInStock } from '../utils/stock';
+import { saveTrackingToken, trackingLink } from '../utils/tracking';
 import Header from '../components/storefront/Header';
 import Footer from '../components/storefront/Footer';
 import { OptimizedImage } from '../components/ui/OptimizedImage';
@@ -76,6 +77,8 @@ const Checkout: React.FC = () => {
   const [confirmation, setConfirmation] = useState<{
     orderId: string;
     total:    number;
+    // The token that opens the public tracking endpoint (ASE-2026-026).
+    trackingToken: string;
   } | null>(null);
 
   const [cartNotice, setCartNotice] = useState<string | null>(null);
@@ -229,7 +232,14 @@ const Checkout: React.FC = () => {
         throw new Error(data.error ?? `Order failed (${res.status})`);
       }
 
-      setConfirmation({ orderId: data.data.id, total: Number(data.data.total ?? total) });
+      const trackingToken = String(data.data.tracking_token ?? '');
+      if (trackingToken) saveTrackingToken(data.data.id, trackingToken);
+
+      setConfirmation({
+        orderId:      data.data.id,
+        total:        Number(data.data.total ?? total),
+        trackingToken,
+      });
       setCart([]);
       setIdempotencyKey(
         typeof crypto !== 'undefined' && crypto.randomUUID
@@ -270,7 +280,7 @@ const Checkout: React.FC = () => {
             </div>
             <div className="flex gap-3 justify-center">
               <Link
-                to={`/track/${confirmation.orderId}`}
+                to={trackingLink(confirmation.orderId, confirmation.trackingToken)}
                 className="px-6 py-3 bg-[#0d1f10] text-white rounded-full font-semibold hover:bg-[#1a3520] transition"
               >
                 Track order

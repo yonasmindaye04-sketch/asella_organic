@@ -1,8 +1,9 @@
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import Header from '../components/storefront/Header';
 import Footer from '../components/storefront/Footer';
 import { useLanguage } from '../LanguageContext';
+import { readTrackingToken } from '../utils/tracking';
 
 const API_BASE = (import.meta as { env: Record<string, string> }).env['VITE_API_URL'] ?? '';
 
@@ -71,10 +72,14 @@ function formatDate(value: string) {
 
 const CustomerOrderTracking: React.FC = () => {
   const { orderId } = useParams();
+  const [searchParams] = useSearchParams();
   const [query, setQuery] = useState(orderId || '');
   const [order, setOrder] = useState<TrackOrder | null>(null);
   const [searching, setSearching] = useState(false);
   const [notFound, setNotFound] = useState(false);
+  // The order number on its own no longer opens this endpoint
+  // (ASE-2026-026); the customer needs the tracking code as well.
+  const [needsToken, setNeedsToken] = useState(false);
   const [error, setError] = useState('');
   const { t } = useLanguage();
 
@@ -91,11 +96,24 @@ const CustomerOrderTracking: React.FC = () => {
 
     setSearching(true);
     setNotFound(false);
+    setNeedsToken(false);
     setError('');
     setOrder(null);
 
+    // The tracking token is the capability for this endpoint
+    // (ASE-2026-026). It comes with the link from the confirmation, or
+    // from this browser when the order was placed here.
+    const token =
+      searchParams.get('token')?.trim() || readTrackingToken(searchId) || '';
+
     try {
-      const res = await fetch(`${API_BASE}/api/orders/track/${encodeURIComponent(searchId)}`);
+      const url = new URL(
+        `${API_BASE}/api/orders/track/${encodeURIComponent(searchId)}`,
+        typeof window !== 'undefined' ? window.location.origin : 'http://localhost',
+      );
+      if (token) url.searchParams.set('token', token);
+
+      const res = await fetch(url.toString());
       const contentType = res.headers.get('content-type');
       let json: any = null;
       if (contentType && contentType.includes('application/json')) {
@@ -103,7 +121,10 @@ const CustomerOrderTracking: React.FC = () => {
       }
 
       if (res.status === 404) {
-        setNotFound(true);
+        // Without a tracking code there is nothing to look up; with one
+        // that does not fit, the order is not there.
+        if (token) setNotFound(true);
+        else setNeedsToken(true);
         return;
       }
       if (!res.ok) {
@@ -119,7 +140,7 @@ const CustomerOrderTracking: React.FC = () => {
     } finally {
       setSearching(false);
     }
-  }, [query]);
+  }, [query, searchParams]);
 
   useEffect(() => {
     if (orderId && !hasFetched.current) {
@@ -180,6 +201,11 @@ const CustomerOrderTracking: React.FC = () => {
           {notFound && (
             <div className="rounded-[20px] border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
               {t('tracking.notFound')}
+            </div>
+          )}
+          {needsToken && (
+            <div className="rounded-[20px] border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+              {t('tracking.needToken')}
             </div>
           )}
           {error && (
