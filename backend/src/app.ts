@@ -21,6 +21,7 @@ import { requestId }        from "./middleware/requestId.js";
 import { idempotencyMiddleware } from "./middleware/idempotency.js";
 import { isBodyParseError, describeBodyParseError } from "./middleware/uploadError.js";
 import { logger, createLogger } from "./lib/logger.js";
+import { isApplicationRoute } from "./lib/spaRoutes.js";
 import compression from "compression";
 import imageRoutes from "./routes/images.js";
 
@@ -395,6 +396,18 @@ app.get(/.*/, (req: Request, res: Response, next: NextFunction) => {
     next();
     return;
   }
+
+  // Only the application's own pages get the shell (ASE-2026-028).
+  //
+  // A path that is not a route of the app used to be answered with the
+  // shell and a 200, so a scanner could not tell a missing route from a
+  // page and a crawler indexed the fallback. Everything that is not a
+  // route falls through to the 404 handler instead.
+  if (!isApplicationRoute(req.path)) {
+    next();
+    return;
+  }
+
   const indexFile = path.join(FRONTEND_DIST_DIR, "index.html");
   if (existsSync(indexFile)) {
     res.sendFile(indexFile);
