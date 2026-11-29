@@ -18,6 +18,7 @@ import { authenticate, authorise } from "../middleware/auth.js";
 import { require2FA }   from "../middleware/2fa.js";
 import { validate }     from "../middleware/validate.js";
 import { recordMovement } from "../lib/inventory.js";
+import { InsufficientStockError, releaseStock, reserveStock } from "../lib/stockReservation.js";
 import { recordCustomerActivity, activityTypeForStatus } from "../lib/customerActivity.js";
 import { enqueueSms } from "../lib/smsQueue.js";
 import { formatOrderStatus, isNotifiableOrderStatus } from "../lib/smsTemplates.js";
@@ -217,6 +218,27 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
       unit_cost:    item.unitCost,
     }));
 
+    // ── Hold the stock for this order ─────────────────────────────────
+    //
+    // ASE-2026-017: the stock used to be checked only when the order was
+    // marked "Delivered", so the stock on hand was free for everybody
+    // until then - two orders for the same last units were both
+    // accepted, and the second one failed at fulfilment.
+    //
+    // The hold is taken here, inside the order transaction, with a
+    // single conditional UPDATE per product. The condition and the
+    // increment are one statement, so two orders that race for the same
+    // units cannot both win.
+    await reserveStock(
+      connection,
+      items.map((item) => ({
+        productId:   item.product_id,
+        name:        item.name,
+        packageSize: item.package_size,
+        quantity:    item.quantity,
+      }))
+    );
+
     const total = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
 
     const cleanCity = fields.city ? String(fields.city).replace(/\s+/g, " ").trim() : fields.city;
@@ -411,6 +433,28 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     await connection.rollback();
     if (err instanceof OrderItemResolutionError) {
       res.status(400).json({ success: false, error: err.message });
+      return;
+    }
+    if (err instanceof InsufficientStockError) {
+      // ASE-2026-017: the order asked for more than the stock that is
+      // available. Say so with the numbers, so the customer learns it
+      // now rather than when the order is about to be delivered.
+      log.warn("Order refused — insufficient stock", {
+        productId: err.productId,
+        requested: err.requested,
+        available: err.available,
+      });
+      res.status(400).json({
+        success: false,
+        error: err.message,
+        details: {
+          product_id:    err.productId,
+          name:          err.productName,
+          package_size:  err.packageSize,
+          requested:     err.requested,
+          available:     err.available,
+        },
+      });
       return;
     }
     log.error("Failed to create order", err);
@@ -872,6 +916,19 @@ router.patch(
           });
           return;
         }
+
+        // The hold is consumed together with the stock: the units have
+        // left the warehouse, so they are no longer held for this order
+        // (ASE-2026-017).
+        await releaseStock(
+          conn,
+          items.map((item: any) => ({
+            productId:   item.product_id,
+            name:        item.item_name,
+            packageSize: item.package_size,
+            quantity:    item.quantity,
+          }))
+        );
       } else if (
         current.status === "Delivered" &&
         status !== "Delivered"
@@ -901,6 +958,38 @@ router.patch(
             [`Order ${orderId} moved back to ${status}`, orderId]
           );
         }
+      }
+
+      // ── Give the hold back when the order will not be fulfilled ────
+      //
+      // ASE-2026-017: the stock was held when the order was accepted.
+      // An order that is cancelled before it is fulfilled will never
+      // take that stock, so the hold goes back into the pool.
+      //
+      // An order that was already Delivered is not touched here: its
+      // hold was consumed together with the stock, and the stock has
+      // just been restored above.
+      if (
+        ["Cancelled", "Returned", "Issue"].includes(status) &&
+        current.status !== "Delivered" &&
+        current.status !== status
+      ) {
+        const [heldItems] = await conn.query(
+          `SELECT product_id, item_name, package_size, quantity
+             FROM order_items
+            WHERE order_id = ?`,
+          [orderId]
+        ) as [any[], any];
+
+        await releaseStock(
+          conn,
+          heldItems.map((item: any) => ({
+            productId:   item.product_id,
+            name:        item.item_name,
+            packageSize: item.package_size,
+            quantity:    item.quantity,
+          }))
+        );
       }
 
       // A transition to the status the order is already in changes nothing.
@@ -1101,6 +1190,45 @@ router.patch(
         [orderId]
       ) as [any[], any];
 
+      // ── Adjust the hold (ASE-2026-017) ────────────────────────────
+      //
+      // An order that is still waiting holds the stock it was accepted
+      // with. When its lines are edited, the hold has to follow: the
+      // old lines are given back first, then the new ones are taken -
+      // in that order, so the order does not block itself.
+      //
+      // An order that is already Delivered holds nothing: its stock was
+      // taken when it was delivered, and the rebalancing below moves
+      // that stock instead.
+      if (!isDelivered) {
+        const [oldLines] = await connection.query(
+          `SELECT product_id, item_name, package_size, quantity
+             FROM order_items
+            WHERE order_id = ?`,
+          [orderId]
+        ) as [any[], any];
+
+        await releaseStock(
+          connection,
+          oldLines.map((item: any) => ({
+            productId:   item.product_id,
+            name:        item.item_name,
+            packageSize: item.package_size,
+            quantity:    item.quantity,
+          }))
+        );
+
+        await reserveStock(
+          connection,
+          items.map((item: any) => ({
+            productId:   item.product_id,
+            name:        item.name,
+            packageSize: item.package_size,
+            quantity:    item.quantity,
+          }))
+        );
+      }
+
       await connection.query(`DELETE FROM order_items WHERE order_id = ?`, [orderId]);
 
       // Map to hold net quantity changes per product_id
@@ -1176,6 +1304,22 @@ router.patch(
       await connection.rollback();
       if (err instanceof OrderItemResolutionError) {
         res.status(400).json({ success: false, error: err.message });
+        return;
+      }
+      if (err instanceof InsufficientStockError) {
+        // ASE-2026-017: the edited lines ask for more than the stock
+        // that is available.
+        res.status(400).json({
+          success: false,
+          error: err.message,
+          details: {
+            product_id:   err.productId,
+            name:         err.productName,
+            package_size: err.packageSize,
+            requested:    err.requested,
+            available:    err.available,
+          },
+        });
         return;
       }
       log.error("Failed to update order items", err);

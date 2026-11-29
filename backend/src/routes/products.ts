@@ -108,18 +108,30 @@ function maySeeArchived(req: Request): boolean {
  * Everybody gets `in_stock` — the answer to "can this be bought right
  * now". Only staff get `inventory_quantity`, the exact number, which is
  * a business figure rather than a shopping detail.
+ *
+ * ASE-2026-017: `in_stock` is the AVAILABLE stock, not the stock on
+ * hand. The difference is the stock that is already held for orders
+ * that were accepted and have not been delivered yet (see
+ * lib/stockReservation.ts). A product whose last units are held for
+ * other customers is not in stock for anybody else, and the shop should
+ * say so instead of taking an order it cannot fill.
  */
 function toCatalogueProduct(
   row: Record<string, unknown>,
   staffView: boolean
 ): Record<string, unknown> {
-  const { inventory_quantity, ...rest } = row;
+  const { inventory_quantity, reserved_quantity, ...rest } = row;
+  const onHand   = Number(inventory_quantity ?? 0);
+  const held     = Number(reserved_quantity ?? 0);
+  const available = Math.max(onHand - held, 0);
   const shaped: Record<string, unknown> = {
     ...rest,
-    in_stock: Number(inventory_quantity ?? 0) > 0,
+    in_stock: available > 0,
   };
   if (staffView) {
     shaped.inventory_quantity = inventory_quantity;
+    shaped.reserved_quantity  = reserved_quantity;
+    shaped.available_quantity = available;
   }
   return shaped;
 }
@@ -213,7 +225,7 @@ router.get(
     let joinClause = "LEFT JOIN product_groups g ON g.id = p.product_group_id";
     const selectFields = `p.id, p.product_group_id, g.name AS group_name,
                           p.name, p.package_size, p.price, p.description, p.image_url,
-                          p.featured, p.tag, p.inventory_quantity, p.active`;
+                          p.featured, p.tag, p.inventory_quantity, p.reserved_quantity, p.active`;
     
     if (req.query.sort === "sales") {
       joinClause += ` LEFT JOIN (
@@ -292,7 +304,7 @@ router.get(
 
     const selectFields = `p.id, p.product_group_id, p.name, p.package_size, p.price,
                           p.description, p.image_url, p.featured, p.tag,
-                          p.inventory_quantity, p.active,
+                          p.inventory_quantity, p.reserved_quantity, p.active,
                           g.name AS group_name, g.description AS group_description,
                           g.image_url AS group_image_url, g.featured AS group_featured,
                           g.tag AS group_tag, g.active AS group_active`;
@@ -527,7 +539,7 @@ router.get(
       const [rows] = await pool.query(
         `SELECT p.id, p.product_group_id, g.name AS group_name,
                 p.name, p.package_size, p.price, p.unit_cost, p.description, p.image_url,
-                p.featured, p.tag, p.inventory_quantity, p.low_stock_threshold, p.active
+                p.featured, p.tag, p.inventory_quantity, p.reserved_quantity, p.low_stock_threshold, p.active
          FROM products p
          LEFT JOIN product_groups g ON g.id = p.product_group_id
          ${where}
@@ -550,7 +562,7 @@ router.get("/:id", authenticateOptional, async (req: Request, res: Response): Pr
     const [rows] = await pool.query(
       `SELECT p.id, p.product_group_id, g.name AS group_name,
               p.name, p.package_size, p.price, p.description, p.image_url,
-              p.featured, p.tag, p.inventory_quantity
+              p.featured, p.tag, p.inventory_quantity, p.reserved_quantity
        FROM products p
        LEFT JOIN product_groups g ON g.id = p.product_group_id
        WHERE p.id = ? AND p.active = true`,
