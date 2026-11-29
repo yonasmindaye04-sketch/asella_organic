@@ -817,6 +817,7 @@ export const store: MockStore = {
   orders: [
     {
       id: "ORD-20261027-T001",
+      tracking_token: "mock-tracking-token-001",
       source: "Website",
       customer_name: "Abebe Bikila",
       phone: "+251911234567",
@@ -838,6 +839,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261027-T002",
+      tracking_token: "mock-tracking-token-002",
       source: "Telegram_MiniApp",
       customer_name: "Tigist Haile",
       phone: "+251912345678",
@@ -859,6 +861,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261027-T003",
+      tracking_token: "mock-tracking-token-003",
       source: "Instagram",
       customer_name: "Bethlehem Tadesse",
       phone: "+251921556677",
@@ -880,6 +883,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261026-Y101",
+      tracking_token: "mock-tracking-token-004",
       source: "Website",
       customer_name: "Yohannes Mekonnen",
       phone: "+251931889900",
@@ -901,6 +905,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261025-A101",
+      tracking_token: "mock-tracking-token-005",
       source: "Website",
       customer_name: "Abebe Bikila",
       phone: "+251911234567",
@@ -922,6 +927,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261024-B202",
+      tracking_token: "mock-tracking-token-006",
       source: "Telegram_MiniApp",
       customer_name: "Tigist Haile",
       phone: "+251912345678",
@@ -943,6 +949,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261023-W104",
+      tracking_token: "mock-tracking-token-007",
       source: "TikTok",
       customer_name: "Kebede Alemu",
       phone: "+251913456789",
@@ -964,6 +971,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261022-C303",
+      tracking_token: "mock-tracking-token-008",
       source: "Website",
       customer_name: "Kebede Alemu",
       phone: "+251913456789",
@@ -985,6 +993,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261020-D404",
+      tracking_token: "mock-tracking-token-009",
       source: "Phone",
       customer_name: "Bethlehem Tadesse",
       phone: "+251921556677",
@@ -1006,6 +1015,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261017-M101",
+      tracking_token: "mock-tracking-token-010",
       source: "Website",
       customer_name: "Abebe Bikila",
       phone: "+251911234567",
@@ -1027,6 +1037,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261012-M102",
+      tracking_token: "mock-tracking-token-011",
       source: "Telegram_MiniApp",
       customer_name: "Tigist Haile",
       phone: "+251912345678",
@@ -1048,6 +1059,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20261006-M103",
+      tracking_token: "mock-tracking-token-012",
       source: "Instagram",
       customer_name: "Yohannes Mekonnen",
       phone: "+251931889900",
@@ -1069,6 +1081,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20260928-E505",
+      tracking_token: "mock-tracking-token-013",
       source: "Website",
       customer_name: "Yohannes Mekonnen",
       phone: "+251931889900",
@@ -1090,6 +1103,7 @@ export const store: MockStore = {
     },
     {
       id: "ORD-20260918-F606",
+      tracking_token: "mock-tracking-token-014",
       source: "Telegram_MiniApp",
       customer_name: "Abebe Bikila",
       phone: "+251911234567",
@@ -2638,6 +2652,8 @@ export async function executeMockQuery(
       customer_id: params[11] || null,
       delivery_date: params[12] || null,
       created_by_staff_id: params[13] || null,
+      // The token that opens the public tracking endpoint (ASE-2026-026).
+      tracking_token: params[14] || crypto.randomUUID(),
       created_at: daysAgo(0),
       updated_at: daysAgo(0),
       deleted_at: null,
