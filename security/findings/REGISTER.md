@@ -67,18 +67,17 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Seventeen findings have been fixed
+**Status since that run (2026-11-28).** Nineteen findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
--009, -010, -011, -012, -013, -014, -015, -016, -022, -024 and -025. The
-pull request each fix landed in, and the regression test that covers it, are
-listed in the "Fixed" table below.
+-009, -010, -011, -012, -013, -014, -015, -016, -018, -022, -023, -024 and
+-025. The pull request each fix landed in, and the regression test that covers
+it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
 than code changes (rotate the Google service-account key; rotate the
 credentials that are in the git history and then rewrite it). The oversell
-ASE-2026-017, the session-lifecycle findings ASE-2026-018 and -023 and the
-affiliate-login ASE-2026-019 are open as well, as are the Low findings
-ASE-2026-020, -021, -026, -027 and -028.
+ASE-2026-017 and the affiliate-login ASE-2026-019 are open as well, as are
+the Low findings ASE-2026-020, -021, -026, -027 and -028.
 
 ---
 
@@ -89,9 +88,7 @@ ASE-2026-020, -021, -026, -027 and -028.
 | ASE-2026-004 | Critical | A Google service-account private key is present on disk in the working directory | ASE-SC-10 | Operations | Immediate | In progress |
 | ASE-2026-005 | Critical | Plaintext credentials were committed and removed from the working tree, but remain in git history | ASE-SC-10 | Engineering | Immediate | In progress |
 | ASE-2026-017 | Medium | Orders are accepted above available stock; stock is only deducted at fulfilment | ASE-BUSL-23 | Engineering | 30 days | Open |
-| ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | ASE-SESS-17 | Engineering | 30 days | Open |
 | ASE-2026-019 | Medium | The affiliate login path has no dedicated affiliate login, so affiliates authenticate through the staff endpoint | ASE-ATHN-01 | Product | 30 days | Open |
-| ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | ASE-SESS-18 | Engineering | 30 days | Open |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | ASE-BUSL-22 | Engineering | 90 days | Open |
 | ASE-2026-020 | Low | `two_factor_secret` is stored in plaintext | ASE-SC-14 | Engineering | 90 days | Open |
 | ASE-2026-021 | Low | Password-reset "used token" tracking is in-process and wiped every 20 minutes, so tokens can be replayed across restarts | ASE-MAN-07 | Engineering | 90 days | Open |
@@ -129,6 +126,8 @@ ASE-2026-020, -021, -026, -027 and -028.
 | ASE-2026-014 | Medium | Archived products are enumerable by anyone via `GET /api/products?active=false` | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/public-catalog.test.ts` (15 cases) |
 | ASE-2026-016 | Medium | Twelve Telegram Mini App route handlers return raw `err.message`, which leaks SQL fragments | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
 | ASE-2026-025 | Medium | Oversized and malformed uploads return 500 instead of a 4xx, because the multer errors are not mapped | PR #9 - 2026-11-28 | PR #9 - `backend/tests/integration/error-disclosure.test.ts` (12 cases) |
+| ASE-2026-018 | Medium | Changing a password does not revoke outstanding access tokens | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
+| ASE-2026-023 | Medium | Refresh tokens are not single-use; the same token can be exchanged for a new session twice | PR #10 - 2026-11-29 | PR #10 - `backend/tests/integration/session-lifecycle.test.ts` (6 cases) |
 
 ---
 
@@ -381,6 +380,35 @@ running the handler, and treat a conflict as "already in flight".
 
 ---
 
+### ASE-2026-018 — Password change does not revoke outstanding access tokens
+
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** PR #10 (2026-11-29). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
+
+Changing a password deleted the refresh tokens and stopped there. Access
+tokens are stateless JWTs with a one-hour lifetime and nothing in them said
+"this was minted before the password changed", so a stolen access token kept
+working for the rest of its hour. Logging out did not help either: logout
+blocklists the JTI of the token that was presented, not the other access
+tokens minted for the same account.
+
+**Impact:** the step a person takes because they believe the old credential
+may be compromised - changing the password - left the compromised sessions
+running.
+
+**Fix:** give every account a session epoch, write it into each access
+token as the `epoch` claim, and move the epoch on whenever a credential
+changes or an account is deactivated. A token whose epoch is behind the
+account's is refused from the next request onwards. The device that changed
+its own password is handed a fresh session in the same response, so it stays
+signed in and every other device is signed out.
+
+**Regression test:** ASE-SESS-17.
+
+---
+
 ### ASE-2026-022 — Idempotency replay returns a double-encoded body
 
 **Severity:** Medium · **Status:** Fixed
@@ -444,7 +472,10 @@ character is a quote.
 
 ### ASE-2026-023 — Refresh tokens are not single-use
 
-**Severity:** Medium · **Status:** Open
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** PR #10 (2026-11-29). Verified against `main`; the regression test
+that covers it is listed in the "Fixed" table above.
 
 `POST /api/auth/refresh` accepts the same refresh token more than once and
 issues a new session each time. The token is neither rotated nor revoked on
@@ -489,6 +520,18 @@ Three `200` responses confirm the token is not single-use.
 **Fix:** rotate the refresh token on every exchange, revoke the presented
 token, and treat a replay of an already-rotated token as a compromise and
 revoke the whole family.
+
+**What PR #10 does.** Every exchange now happens inside one transaction with
+the token row locked, and the token is spent by a conditional `UPDATE`
+(`used_at IS NULL`) whose affected-row count is the decision. The successor
+token is a new row in the same family, so the chain can be revoked in one
+statement. A token that is presented after it was spent is a replay: if the
+caller also holds a live session of their own - the browser that kept an old
+copy of the token beside the new cookie - only that request is refused; if
+they do not, the whole family is revoked and the replay is audited. A short
+grace window (`REFRESH_REUSE_GRACE_MS`, 10 seconds by default) keeps two
+clients that present the same token at the same moment from being read as a
+theft.
 
 **Regression test:** ASE-SESS-18.
 
