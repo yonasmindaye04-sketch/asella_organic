@@ -197,6 +197,23 @@ export class HttpClient {
       { username, password },
       options
     );
+    return this.sessionFrom(response);
+  }
+
+  /**
+   * The affiliate portal has its own door (ASE-2026-019): the staff login
+   * refuses an affiliate account and points at this one.
+   */
+  async affiliateLogin(username, password, options = {}) {
+    const response = await this.post(
+      "/api/affiliate/login",
+      { username, password },
+      options
+    );
+    return this.sessionFrom(response);
+  }
+
+  sessionFrom(response) {
     const token =
       response.json?.data?.token ||
       response.json?.token ||

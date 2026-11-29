@@ -130,8 +130,10 @@ beforeAll(async () => {
 
   const [adminRes, affARes, affBRes] = await Promise.all([
     request(app).post("/api/auth/login").send({ username: `cm_admin_${adminId.slice(0, 8)}@test.com`, password: PASSWORD }),
-    request(app).post("/api/auth/login").send({ username: `cm_a_${affUserA.slice(0, 8)}@test.com`, password: PASSWORD }),
-    request(app).post("/api/auth/login").send({ username: `cm_b_${affUserB.slice(0, 8)}@test.com`, password: PASSWORD }),
+    // Affiliates sign in at their own door (ASE-2026-019), not at the
+    // staff login.
+    request(app).post("/api/affiliate/login").send({ username: `cm_a_${affUserA.slice(0, 8)}@test.com`, password: PASSWORD }),
+    request(app).post("/api/affiliate/login").send({ username: `cm_b_${affUserB.slice(0, 8)}@test.com`, password: PASSWORD }),
   ]);
 
   adminToken = adminRes.body?.data?.token;

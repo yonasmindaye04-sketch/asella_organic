@@ -45,6 +45,7 @@ let adminToken: string;
 let managerToken: string;
 let employeeToken: string;
 let affiliateToken: string;
+let affiliateUserId: string;
 let twoFaSecret: string;
 let generateSync: ((options: { secret: string }) => string) | null = null;
 
@@ -83,6 +84,8 @@ beforeAll(async () => {
   generateSync = generate as unknown as (options: { secret: string }) => string;
   twoFaSecret = generateSecret();
 
+  affiliateUserId = crypto.randomUUID();
+
   await pool.query(
     `INSERT INTO staff_users (id, username, email, password_hash, full_name, role, active)
      VALUES (?, ?, ?, ?, 'SMS Admin', 'admin', true),
@@ -94,8 +97,18 @@ beforeAll(async () => {
       crypto.randomUUID(), uid("sms_admin"), `sms_admin_${TS}@test.com`, hash,
       crypto.randomUUID(), uid("sms_mgr"), `sms_mgr_${TS}@test.com`, hash,
       crypto.randomUUID(), uid("sms_emp"), `sms_emp_${TS}@test.com`, hash,
-      crypto.randomUUID(), uid("sms_aff"), `sms_aff_${TS}@test.com`, hash,
+      affiliateUserId, uid("sms_aff"), `sms_aff_${TS}@test.com`, hash,
     ],
+  );
+
+  // An affiliate account is only an affiliate account when it has a
+  // linked, active profile - the portal says the same thing, and the
+  // affiliate login says it before it hands out a session
+  // (ASE-2026-019).
+  await pool.query(
+    `INSERT INTO affiliate_profiles (id, user_id, referral_code, full_name, email, is_active)
+     VALUES (?, ?, ?, 'SMS Affiliate', ?, true)`,
+    [crypto.randomUUID(), affiliateUserId, uid("SMSA"), `sms_aff_${TS}@test.com`]
   );
 
   const [admin] = await pool.query(`SELECT id FROM staff_users WHERE email = ?`, [`sms_admin_${TS}@test.com`]) as [any[], any];
@@ -111,11 +124,19 @@ beforeAll(async () => {
     return res.body?.data?.token as string;
   };
 
+  // Affiliates sign in at their own door (ASE-2026-019).
+  const affiliateLogin = async (email: string) => {
+    const res = await request(app)
+      .post("/api/affiliate/login")
+      .send({ email, password: smsCredential() });
+    return res.body?.data?.token as string;
+  };
+
   [adminToken, managerToken, employeeToken, affiliateToken] = await Promise.all([
     login(`sms_admin_${TS}@test.com`),
     login(`sms_mgr_${TS}@test.com`),
     login(`sms_emp_${TS}@test.com`),
-    login(`sms_aff_${TS}@test.com`),
+    affiliateLogin(`sms_aff_${TS}@test.com`),
   ]);
 });
 
@@ -129,6 +150,10 @@ afterAll(async () => {
   for (const key of templateKeys) {
     await pool.query(`DELETE FROM sms_templates WHERE template_key = ?`, [key]).catch(() => {});
   }
+  await pool.query(
+    `DELETE FROM affiliate_profiles WHERE user_id = ?`,
+    [affiliateUserId],
+  ).catch(() => {});
   await pool.query(
     `DELETE FROM staff_users WHERE email LIKE 'sms\\_%@test.com'`,
   ).catch(() => {});

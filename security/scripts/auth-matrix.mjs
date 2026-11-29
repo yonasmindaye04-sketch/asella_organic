@@ -140,9 +140,16 @@ async function loginRole(config, role) {
   if (!creds) return null;
 
   const client = createHttpClient(config);
-  const result = await client.login(creds.username, creds.password, {
+  const options = {
     headers: { "x-forwarded-for": testIp(role.length * 17 + 3) },
-  });
+  };
+
+  // An affiliate account has its own door (ASE-2026-019). The staff login
+  // refuses an affiliate account and points at the portal login.
+  const result =
+    role === "affiliate"
+      ? await client.affiliateLogin(creds.username, creds.password, options)
+      : await client.login(creds.username, creds.password, options);
 
   return { role, client, ...result, credentials: creds };
 }
