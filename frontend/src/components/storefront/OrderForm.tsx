@@ -7,6 +7,7 @@ import { useProducts } from '../../hooks/useProducts';
 import OrderReceipt from './OrderReceipt';
 import type { ReceiptData } from './OrderReceipt';
 import { api, type Order } from '../../services/api';
+import { saveTrackingToken } from '../../utils/tracking';
 import { useLanguage } from '../../LanguageContext';
 import ButtonSpinner from '../ui/ButtonSpinner';
 
@@ -192,11 +193,26 @@ const OrderForm: React.FC = () => {
       const res = await api.post<any>('/api/orders', orderData);
       
       if (res.success && res.data) {
-        toast(t('orderForm.successMessage'), 'success');
         // Fetch full order via public tracking endpoint to get receipt data without 401.
         // The endpoint needs the tracking token (ASE-2026-026): the order id
         // on its own is not a capability any more.
         const trackingToken = String(res.data.tracking_token ?? '');
+        // Keep the token for this browser. Without this the customer who
+        // orders here has no way back to the full tracking page: the
+        // token was used once for the receipt and thrown away.
+        if (trackingToken) saveTrackingToken(res.data.id, trackingToken);
+
+        const backorderedItems: string[] = Array.isArray(res.data.backordered_items)
+          ? res.data.backordered_items.map(
+              (item: any) => `${item.name} (${item.package_size})`
+            )
+          : [];
+        toast(
+          backorderedItems.length > 0
+            ? `${t('orderForm.backorderNotice')} ${backorderedItems.join(', ')}`
+            : t('orderForm.successMessage'),
+          'success'
+        );
         const fullOrder = await api.get<Order>(
           `/api/orders/track/${res.data.id}${trackingToken ? `?token=${encodeURIComponent(trackingToken)}` : ''}`,
         );
@@ -217,6 +233,7 @@ const OrderForm: React.FC = () => {
               unit_price: Number(item.unit_price)
             })),
             date: order.created_at,
+            trackingToken,
           });
         } else {
           // Fallback to local data
@@ -230,6 +247,7 @@ const OrderForm: React.FC = () => {
             total: res.data.total,
             items: orderItems,
             date: new Date().toISOString(),
+            trackingToken,
           });
         }
       } else {

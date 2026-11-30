@@ -132,13 +132,27 @@ describe("the tracking endpoint", () => {
     expect(res.body?.data?.id).toBe(orderId);
   });
 
-  it("does not open with the order id alone", async () => {
+  it("opens the status, and only the status, with the order id alone", async () => {
     const res = await request(app).get(`/api/orders/track/${orderId}`);
 
-    expect(res.status).toBe(404);
-    expect(res.body?.success).toBe(false);
-    // No customer data in the answer.
-    expect(res.body?.data).toBeUndefined();
+    // A customer with no tracking link can still see where the parcel
+    // is - the receipt prints the order id, and that is all some
+    // customers have.
+    expect(res.status).toBe(200);
+    expect(res.body?.success).toBe(true);
+    expect(res.body?.data?.id).toBe(orderId);
+    expect(res.body?.data?.status).toBeTruthy();
+    expect(res.body?.data?.restricted).toBe(true);
+
+    // But the id is not the key to the customer: no name, phone,
+    // address, notes, items or total without the token.
+    for (const field of ["customer_name", "phone", "location", "notes", "items", "total"]) {
+      expect(res.body?.data?.[field]).toBeUndefined();
+    }
+    // The timeline carries the status changes, not the notes on them.
+    expect(
+      (res.body?.data?.history ?? []).every((entry: any) => entry.note === undefined)
+    ).toBe(true);
   });
 
   it("does not open with a wrong token", async () => {

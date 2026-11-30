@@ -26,17 +26,23 @@ interface TrackHistory {
 
 interface TrackOrder {
   id: string;
-  customer_name: string;
-  phone: string;
   status: string;
-  total: number;
+  created_at: string;
+  /**
+   * True when the endpoint answered with the status alone, because the
+   * request carried no tracking token. The customer's details, the
+   * items and the total are not in that answer (ASE-2026-026).
+   */
+  restricted?: boolean;
+  customer_name?: string;
+  phone?: string;
+  total?: number;
   city?: string | null;
   location?: string | null;
   order_type?: string | null;
   notes?: string | null;
-  created_at: string;
   delivery_date?: string | null;
-  items: TrackItem[];
+  items?: TrackItem[];
   history: TrackHistory[];
 }
 
@@ -77,9 +83,6 @@ const CustomerOrderTracking: React.FC = () => {
   const [order, setOrder] = useState<TrackOrder | null>(null);
   const [searching, setSearching] = useState(false);
   const [notFound, setNotFound] = useState(false);
-  // The order number on its own no longer opens this endpoint
-  // (ASE-2026-026); the customer needs the tracking code as well.
-  const [needsToken, setNeedsToken] = useState(false);
   const [error, setError] = useState('');
   const { t } = useLanguage();
 
@@ -96,13 +99,13 @@ const CustomerOrderTracking: React.FC = () => {
 
     setSearching(true);
     setNotFound(false);
-    setNeedsToken(false);
     setError('');
     setOrder(null);
 
-    // The tracking token is the capability for this endpoint
+    // The tracking token is the capability for the FULL answer
     // (ASE-2026-026). It comes with the link from the confirmation, or
-    // from this browser when the order was placed here.
+    // from this browser when the order was placed here. Without it the
+    // endpoint still answers - with the status only.
     const token =
       searchParams.get('token')?.trim() || readTrackingToken(searchId) || '';
 
@@ -121,10 +124,9 @@ const CustomerOrderTracking: React.FC = () => {
       }
 
       if (res.status === 404) {
-        // Without a tracking code there is nothing to look up; with one
-        // that does not fit, the order is not there.
-        if (token) setNotFound(true);
-        else setNeedsToken(true);
+        // The order is not there, or the token does not belong to it -
+        // the endpoint does not say which (ASE-2026-026).
+        setNotFound(true);
         return;
       }
       if (!res.ok) {
@@ -149,6 +151,8 @@ const CustomerOrderTracking: React.FC = () => {
     }
   }, [orderId, handleSearch]);
 
+  const restricted = order?.restricted === true;
+  const items = order?.items ?? [];
   const currentStatus = normalizeStatus(order?.status ?? 'pending');
   const currentStepIndex = useMemo(() => {
     if (currentStatus === 'cancelled') return -1;
@@ -203,11 +207,6 @@ const CustomerOrderTracking: React.FC = () => {
               {t('tracking.notFound')}
             </div>
           )}
-          {needsToken && (
-            <div className="rounded-[20px] border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
-              {t('tracking.needToken')}
-            </div>
-          )}
           {error && (
             <div className="rounded-[20px] border border-red-200 bg-red-50 p-5 text-sm text-red-800">
               {error}
@@ -215,6 +214,11 @@ const CustomerOrderTracking: React.FC = () => {
           )}
           {order && (
             <article className="animate-fade-up space-y-6">
+              {restricted && (
+                <div className="rounded-[20px] border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+                  {t('tracking.restrictedNote')}
+                </div>
+              )}
               <section className="rounded-3xl border border-border bg-white dark:bg-[#1a1a1a] p-8 shadow-md">
                 <div className="grid grid-cols-2 gap-x-8 gap-y-6 md:grid-cols-[1fr_1fr_auto]">
                   <div>
@@ -226,21 +230,25 @@ const CustomerOrderTracking: React.FC = () => {
                     <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.placedOnLabel')}</p>
                     <p className="font-mono text-[14px] text-obsidian dark:text-white">{new Date(order.created_at).toLocaleDateString('en-GB', { month: 'short', day: 'numeric', year: 'numeric' })}</p>
                   </div>
-                  <div>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.customerLabel')}</p>
-                    <p className="text-[15px] font-bold text-obsidian dark:text-white">{order.customer_name}</p>
-                  </div>
-                  <div>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.totalAmountLabel')}</p>
-                    <p className="text-[15px] font-bold text-highland-gold">{Number(order.total).toLocaleString()} {t('common.currency')}</p>
-                  </div>
+                  {!restricted && (
+                    <>
+                      <div>
+                        <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.customerLabel')}</p>
+                        <p className="text-[15px] font-bold text-obsidian dark:text-white">{order.customer_name}</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.totalAmountLabel')}</p>
+                        <p className="text-[15px] font-bold text-highland-gold">{Number(order.total).toLocaleString()} {t('common.currency')}</p>
+                      </div>
+                    </>
+                  )}
                   <div className="md:text-right">
                     <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.statusLabel')}</p>
                     <p className="inline-block px-3 py-1 rounded-full bg-[#f0f5f0] dark:bg-obsidian-light text-obsidian dark:text-white text-[13px] font-bold uppercase tracking-wider">{STATUS_LABELS_EN[currentStatus] ?? order.status}</p>
                   </div>
                   <div>
                     <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.locationLabel')}</p>
-                    <p className="text-[14px] font-semibold text-slate-700 dark:text-slate-300">{order.location || order.city || '-'}</p>
+                    <p className="text-[14px] font-semibold text-slate-700 dark:text-slate-300">{restricted ? (order.city || '-') : (order.location || order.city || '-')}</p>
                   </div>
                   <div>
                     <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500 mb-1">{t('tracking.typeLabel')}</p>
@@ -289,15 +297,15 @@ const CustomerOrderTracking: React.FC = () => {
                 </section>
               )}
 
-              {order.items.length > 0 && (
+              {items.length > 0 && (
                 <section className="rounded-3xl border border-border bg-white dark:bg-[#1a1a1a] p-8 shadow-md">
                   <p className="mb-5 font-mono text-[10px] uppercase tracking-[0.2em] text-slate-500">{t('tracking.itemsTitle')}</p>
                   <div className="overflow-hidden rounded-2xl border border-border bg-transparent">
-                    {order.items.length === 0 ? (
+                    {items.length === 0 ? (
                       <p className="p-6 text-[15px] text-slate-500">{t('tracking.noItemsMsg')}</p>
                     ) : (
                       <div className="divide-y divide-border">
-                        {order.items.map((item, index) => (
+                        {items.map((item, index) => (
                           <div key={`${item.item_name}-${index}`} className="flex items-center justify-between gap-4 p-5 hover:bg-slate-50 dark:hover:bg-[#222] transition-colors">
                             <div>
                               <p className="font-bold text-[16px] text-obsidian dark:text-white">{item.item_name}</p>

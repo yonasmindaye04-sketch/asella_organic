@@ -13,6 +13,13 @@ export interface ReceiptData {
   cashier?: string;
   paymentMethod?: string;
   discount?: number;
+  /**
+   * The capability that opens the full tracking page (ASE-2026-026).
+   * Without it the printed slip can only send the customer to the
+   * status view, because the order id alone no longer reveals the
+   * items and the delivery details.
+   */
+  trackingToken?: string;
 }
 
 interface OrderReceiptProps {
@@ -233,8 +240,14 @@ const OrderReceipt: React.FC<OrderReceiptProps> = ({ data, onClose }) => {
                   </p>
                   <p style={{ fontSize: 10, color: '#000', fontWeight: 500, marginTop: 2, lineHeight: 1.2 }}>
                     Visit asellaorganic.com/track<br />
-                    and enter this ID to track your order
+                    and enter this ID to see the status
                   </p>
+                  {data.trackingToken && (
+                    <p style={{ fontSize: 8, color: '#000', fontWeight: 500, marginTop: 3, lineHeight: 1.25, wordBreak: 'break-all' }}>
+                      Full details:<br />
+                      asellaorganic.com/track/{data.orderId}?token={data.trackingToken}
+                    </p>
+                  )}
                 </div>
 
                 {/* Footer Box */}
