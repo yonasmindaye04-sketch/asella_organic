@@ -1274,21 +1274,49 @@ async function handleCallback(query: any): Promise<void> {
 
           const [items] = await pool.query(`SELECT * FROM order_items WHERE order_id = ?`, [orderId]) as [any[], any];
           console.log(`[delivery_accept] Sending details to driver ${driverChatId}`);
-          const dmSent = await sendDetailsToAssignedDriver(driverChatId, { ...order, items });
+          const dm = await sendDetailsToAssignedDriver(driverChatId, { ...order, items });
 
-          if (!dmSent) {
-            // Driver hasn't started the bot in private — can't DM them.
-            // Post the full order details as a reply in the delivery group so
-            // they still receive the information immediately.
-            console.warn(`[delivery_accept] DM to driver ${driverChatId} failed (bot not started). Falling back to group reply.`);
-            const fallbackGroupId = message?.chat?.id ?? process.env.TELEGRAM_DELIVERY_GROUP_ID;
-            if (fallbackGroupId) {
-              await sendDetailsToGroupAsReply(
-                fallbackGroupId,
-                messageId,
-                driverDisplayName,
-                { ...order, items }
+          if (dm.ok) {
+            console.log(`[delivery_accept] Details delivered privately to ${driverChatId}`);
+          } else {
+            // The accept can come from a colleague's phone, and a driver may
+            // have linked a different chat than the one that pressed the
+            // button. Try the chat on file before giving up on the private
+            // message.
+            const [linkedRows] = await pool.query(
+              `SELECT telegram_chat_id FROM staff_users
+               WHERE telegram_chat_id IS NOT NULL AND active = TRUE AND deleted_at IS NULL
+                 AND (telegram_chat_id = ? OR username = ?)
+               LIMIT 1`,
+              [Number(driverChatId) || 0, driverTag ?? ""]
+            ) as [any[], any];
+            const linkedChatId = linkedRows[0]?.telegram_chat_id;
+            const driverLinked = !!linkedChatId;
+            let delivered = false;
+
+            if (linkedChatId && String(linkedChatId) !== String(driverChatId)) {
+              console.log(`[delivery_accept] Retrying private message to linked chat ${linkedChatId}`);
+              const retry = await sendDetailsToAssignedDriver(linkedChatId, { ...order, items });
+              delivered = retry.ok;
+            }
+
+            if (!delivered) {
+              // Post the order details as a reply in the delivery group so the
+              // driver still has the information, and word the message for
+              // their real state: linked drivers are not asked to link again.
+              console.warn(
+                `[delivery_accept] DM to driver ${driverChatId} failed (${dm.reason ?? "unknown"}), linked=${driverLinked}. Falling back to group reply.`
               );
+              const fallbackGroupId = message?.chat?.id ?? process.env.TELEGRAM_DELIVERY_GROUP_ID;
+              if (fallbackGroupId) {
+                await sendDetailsToGroupAsReply(
+                  fallbackGroupId,
+                  messageId,
+                  driverDisplayName,
+                  { ...order, items },
+                  { driverLinked }
+                );
+              }
             }
           }
 

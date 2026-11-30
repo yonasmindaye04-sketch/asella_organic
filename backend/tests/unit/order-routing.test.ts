@@ -16,6 +16,7 @@ import {
   isAbroadCity,
   isAddisAbabaCity,
   isFranchiseOrder,
+  isRegionalCity,
   normalizeCityName,
   notifyOrderDestination,
   routeOrderNotifications,
@@ -136,6 +137,57 @@ describe("classifyOrderDestination", () => {
         notes: "Franchise Type: East",
       })
     ).toEqual({ kind: "admin_franchise" });
+  });
+});
+
+describe("classifyOrderDestination (city spellings)", () => {
+  it("routes an Addis neighbourhood delivery to the group", () => {
+    for (const city of ["Kality", "Ayat", "Megenagna", "Summit", "Hana Mariam", "22"]) {
+      expect(classifyOrderDestination({ city, order_type: "delivery" })).toEqual({
+        kind: "delivery_group",
+      });
+    }
+  });
+
+  it("still routes a regional town delivery to the admin", () => {
+    for (const city of ["Asella", "Hawassa", "Adama", "Bahir Dar"]) {
+      expect(classifyOrderDestination({ city, order_type: "delivery" })).toEqual({
+        kind: "admin_alert",
+        label: "Other Region Delivery Order",
+      });
+    }
+  });
+
+  it("accepts padded and upper-case order types", () => {
+    expect(classifyOrderDestination({ city: "Addis Ababa", order_type: " DELIVERY " })).toEqual({
+      kind: "delivery_group",
+    });
+  });
+
+  it("keeps a counter sale quiet", () => {
+    expect(classifyOrderDestination({ city: "Addis Ababa", order_type: "Phone" })).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("sends a delivery with no city to the group rather than nowhere", () => {
+    expect(classifyOrderDestination({ city: "", order_type: "delivery" })).toEqual({
+      kind: "delivery_group",
+    });
+  });
+});
+
+describe("isRegionalCity", () => {
+  it("recognises the other-regions choices and towns", () => {
+    for (const city of ["Other Regions", "other regions", "Abroad", "Asella", "Hawassa"]) {
+      expect(isRegionalCity(city)).toBe(true);
+    }
+  });
+
+  it("keeps Addis neighbourhoods with the delivery team", () => {
+    for (const city of ["Addis Ababa", "Kality", "Ayat", "Bole", ""]) {
+      expect(isRegionalCity(city)).toBe(false);
+    }
   });
 });
 

@@ -6,7 +6,7 @@ import pool from "../config/db.js";
 import crypto from "crypto";
 
 // ─── Low-level API caller ─────────────────────────────────────────────────
-async function tg(method: string, body: Record<string, unknown>): Promise<any> {
+async function tg(method: string, body: Record<string, unknown>, attempt = 0): Promise<any> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     console.error("[telegram] Missing TELEGRAM_BOT_TOKEN env var.");
@@ -21,6 +21,18 @@ async function tg(method: string, body: Record<string, unknown>): Promise<any> {
     const data = await res.json();
     if (!data.ok) {
       console.error(`[telegram] ${method} error:`, data.description);
+
+      // Telegram rate-limits a group to roughly 20 messages a minute. A
+      // batch of orders used to lose its announcements here: the send
+      // failed, nothing retried it, and the drivers never saw the order.
+      // Wait the requested time and try once more.
+      if (attempt < 2 && (data.error_code === 429 || data.parameters?.retry_after)) {
+        const seconds = Math.min(Number(data.parameters?.retry_after ?? 1), 5);
+        console.warn(`[telegram] ${method} rate-limited, retrying in ${seconds}s`);
+        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+        return tg(method, body, attempt + 1);
+      }
+
       if (
         data.description &&
         data.description.toLowerCase().includes("can't parse entities") &&
@@ -517,21 +529,31 @@ export async function sendToDeliveryGroup(
   return null;
 }
 
+/** Why a private delivery message did or did not reach the driver. */
+export interface DeliveryDmOutcome {
+  ok: boolean;
+  /** Telegram's own explanation, when the send failed. */
+  reason?: string;
+}
+
 /**
  * Send full order details privately to the assigned driver.
- * Returns true if the message was delivered successfully, false otherwise.
- * Failure typically means the driver has not started a private chat with the bot.
+ *
+ * A failure usually means the driver never started a private chat with the
+ * bot, or blocked it. The reason is returned so the caller can tell the
+ * difference and stop asking a connected driver to connect again.
  */
 export async function sendDetailsToAssignedDriver(
   driverChatId: string | number,
   order: Record<string, unknown>
-): Promise<boolean> {
+): Promise<DeliveryDmOutcome> {
   const result = await tg("sendMessage", {
     chat_id:    driverChatId,
     text:       formatPrivateDeliveryMessage(order),
     parse_mode: "Markdown",
   });
-  return !!(result?.ok);
+  if (result?.ok) return { ok: true };
+  return { ok: false, reason: String(result?.description ?? "no response") };
 }
 
 /**
@@ -578,7 +600,8 @@ export async function sendDetailsToGroupAsReply(
   groupChatId: string | number,
   replyToMessageId: number | undefined,
   driverDisplayName: string,
-  order: Record<string, unknown>
+  order: Record<string, unknown>,
+  options: { driverLinked?: boolean } = {}
 ): Promise<void> {
   const items: any[] = Array.isArray(order.items) ? order.items : [];
   const itemsSummary = items.length
@@ -591,6 +614,27 @@ export async function sendDetailsToGroupAsReply(
     : "No items listed";
 
   const botUser = await resolveBotUsername();
+  const portalUrl = process.env.PUBLIC_URL
+    ? `${process.env.PUBLIC_URL.replace(/\/+$/, "")}/dashboard/tracking`
+    : "";
+
+  // A driver who has already linked their account gets asked to "start the
+  // bot" for every failed DM, which reads as "you were never connected" and
+  // sends them through the link flow again. Only an unlinked driver needs
+  // the /start instruction; a linked one needs a way to see the details.
+  const contactLines = options.driverLinked
+    ? [
+        `Your account is linked, but Telegram could not deliver the private message.`,
+        portalUrl
+          ? `Open the Delivery Portal to see the customer details: ${portalUrl}`
+          : `Open the Delivery Portal to see the customer details.`,
+      ]
+    : [
+        `Customer contact details are protected.`,
+        `Please start a private chat with the bot (@${botUser}) by sending /start to receive full customer details directly.`,
+        portalUrl ? `You can also view them in the Delivery Portal: ${portalUrl}` : "",
+      ].filter(Boolean);
+
   const text = [
     `Order Assigned - ${driverDisplayName}`,
     `----------------------------------`,
@@ -601,8 +645,7 @@ export async function sendDetailsToGroupAsReply(
     `Items:`,
     itemsSummary,
     `----------------------------------`,
-    `Customer contact details are protected.`,
-    `Please start a private chat with the bot (@${botUser}) by sending /start to receive full customer details directly.`,
+    ...contactLines,
   ].join("\n");
 
   const body: Record<string, unknown> = {

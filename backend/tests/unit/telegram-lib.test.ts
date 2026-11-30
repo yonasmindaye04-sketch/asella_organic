@@ -70,6 +70,7 @@ import {
   sendOrderToAdmin,
   sendToDeliveryGroup,
   sendDetailsToAssignedDriver,
+  sendDetailsToGroupAsReply,
   sendTelegramToCustomer,
   sendLowStockAlert,
   sendStockRequestAlert,
@@ -356,10 +357,45 @@ describe("sendToDeliveryGroup", () => {
 
 describe("sendDetailsToAssignedDriver", () => {
   it("sends a private formatted message to the driver chat id", async () => {
-    await sendDetailsToAssignedDriver(777, { id: "ORD-1", items: [] });
+    const outcome = await sendDetailsToAssignedDriver(777, { id: "ORD-1", items: [] });
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.chat_id).toBe(777);
     expect(body.text).toContain("*DELIVERY ORDER");
+    expect(outcome).toEqual({ ok: true });
+  });
+
+  it("reports why the private message failed", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({ ok: false, description: "Forbidden: bot was blocked by the user" }),
+    });
+    const outcome = await sendDetailsToAssignedDriver(777, { id: "ORD-1", items: [] });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.reason).toContain("blocked");
+  });
+});
+
+describe("sendDetailsToGroupAsReply", () => {
+  /** The group fallback is a plain-text message; find its body. */
+  function sentText(): string {
+    const call = [...mockFetch.mock.calls]
+      .reverse()
+      .find((c) => JSON.parse(c[1].body).text?.startsWith("Order Assigned"));
+    return JSON.parse(call![1].body).text as string;
+  }
+
+  it("asks an unlinked driver to start the bot", async () => {
+    await sendDetailsToGroupAsReply(-100123, 5, "Kal", { id: "ORD-9", items: [] });
+    expect(sentText()).toContain("start a private chat with the bot");
+  });
+
+  it("does not ask a linked driver to start the bot again", async () => {
+    await sendDetailsToGroupAsReply(
+      -100123, 5, "Kal", { id: "ORD-9", items: [] }, { driverLinked: true }
+    );
+    const text = sentText();
+    expect(text).toContain("Your account is linked");
+    expect(text).not.toContain("/start");
   });
 });
 
