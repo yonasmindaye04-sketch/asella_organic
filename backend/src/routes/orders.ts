@@ -29,12 +29,10 @@ import {
   UpdateItemsSchema,
 } from "../schemas/index.js";
 import {
-  sendOrderToAdmin,
-  sendAdminOrderAlert,
-  sendToDeliveryGroup,
   sendSimpleMessage,
   sendTelegramToCustomer,
 } from "../lib/telegram.js";
+import { routeOrderNotifications } from "../lib/orderRouting.js";
 import { mirrorToSheets, mirrorOrderStatusToSheets, mirrorOrderDeletionToSheets } from "../lib/sheets.js";
 import { sanitizeObject, randomId }   from "../lib/security.js";
 import { createLogger }               from "../lib/logger.js";
@@ -384,40 +382,19 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
       } catch { /* non-blocking */ }
     })();
 
-    const isFranchise = (fields.notes as string | undefined)?.includes("Franchise Type:");
-    const cityClean = (cleanCity || (fields.city as string) || "").trim().toLowerCase();
-    const ADDIS_MATCHERS = [
-      "addis ababa", "addis abeba", "finfinne", "sheger",
-      "bole", "yeka", "arada", "kirkos", "nifas silk", "gullele", "kolfe", "akaki", "lideta", "lemi kura"
-    ];
-    const isAddisAbaba = ADDIS_MATCHERS.some((m) => cityClean.includes(m));
-    const isAbroad = cityClean === "abroad" || cityClean.includes("abroad");
-
-    if (isFranchise) {
-      // Franchise/bulk orders always go to admin
-      void sendOrderToAdmin({ id: orderId, ...fields, total, items, message_type: "franchise" });
-    } else if (isAbroad) {
-      // Abroad orders: full details to admin with a clear label
-      void sendAdminOrderAlert({ id: orderId, ...fields, total, items }, "Abroad Order");
-    } else if (fields.order_type === "delivery") {
-      if (isAddisAbaba) {
-        // Standard Addis Ababa delivery: route to the delivery group
-        void sendToDeliveryGroup({ id: orderId, ...fields, total, items });
-      } else {
-        // Regional delivery: notify delivery group (marked as regional) AND notify admin
-        void sendToDeliveryGroup({ id: orderId, ...fields, total, items, is_regional: true });
-        void sendAdminOrderAlert(
-          { id: orderId, ...fields, total, items },
-          "Other Region Delivery Order"
-        );
-      }
-    } else if (!isAddisAbaba) {
-      // Other regions (pickup): notify admin directly
-      void sendAdminOrderAlert(
-        { id: orderId, ...fields, total, items },
-        "Other Region Order"
-      );
-    }
+    // Where this order goes, and who is told about it.
+    //
+    // One rule for every order channel, in backend/src/lib/orderRouting.ts.
+    // It used to live here, and it was wrong: a regional delivery order
+    // was posted to the delivery group AND to the admin, with a message
+    // that said it had not been posted to the group.
+    routeOrderNotifications({
+      id: orderId,
+      ...fields,
+      city: cleanCity || fields.city,
+      total,
+      items,
+    });
     void mirrorToSheets({ id: orderId, ...fields, total, items });
     void sendTelegramToCustomer({
       phone:   fields.phone,

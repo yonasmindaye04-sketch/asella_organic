@@ -15,7 +15,6 @@ import {
   sendDetailsToGroupAsReply,
   sendSimpleMessage,
   sendTelegramToCustomer,
-  sendToDeliveryGroup,
   sendWithButtons,
   setChatMenuButton,
   getBotMe,
@@ -26,6 +25,7 @@ import {
   sendTelegramPush,
   escapeMarkdown,
 } from "../lib/telegram.js";
+import { routeOrderNotifications } from "../lib/orderRouting.js";
 import { mirrorDeliveryAssignmentToSheets, mirrorOrderStatusToSheets } from "../lib/sheets.js";
 import { validateTelegramInitData } from "../lib/telegram-auth.js";
 import { authenticate, authorise } from "../middleware/auth.js";
@@ -765,9 +765,11 @@ async function createTelegramOrder(order: ParsedTelegramOrder, chatId: string | 
     connection.release();
   }
 
-  if (fields.order_type === "delivery") {
-    void sendToDeliveryGroup({ id: orderId, ...fields, total, items });
-  }
+  // Same routing rule as every other order channel: an Addis Ababa
+  // delivery goes to the delivery group, anything else goes to the admin
+  // for manual processing. This path used to post every delivery order to
+  // the group, whatever the region.
+  routeOrderNotifications({ id: orderId, ...fields, total, items });
   return { id: orderId, total };
 }
 
@@ -2017,10 +2019,9 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
       connection.release();
     }
 
-    // Delivery routing to staff/delivery group
-    if (fields.order_type === "delivery") {
-      void sendToDeliveryGroup({ id: orderId, ...fields, total, items });
-    }
+    // Delivery routing — the same rule as every other order channel
+    // (backend/src/lib/orderRouting.ts).
+    routeOrderNotifications({ id: orderId, ...fields, total, items });
 
     // In-app notification for the bell in the Mini App header.
     void recordCustomerNotification({
