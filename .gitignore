@@ -72,7 +72,9 @@ newman/
 backend/.env
 backend/.env.local
 project.md
-readme.md
+# Anchored to the repository root: on a case-insensitive filesystem an
+# unanchored 'readme.md' also matched security/README.md, which is source.
+/readme.md
 report.md
 asella-organic-web-afd3fbe2eab3.json
 
