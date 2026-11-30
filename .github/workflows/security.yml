@@ -1,0 +1,176 @@
+name: Security
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Asella Organic security program.
+#
+#   static   — every push and pull request: dependencies, secrets, SAST
+#   passive  — nightly against production: headers, CSP, CORS, TLS
+#   active   — manual only, against staging: the full active suite
+#
+# Production credentials are never used here.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master, develop]
+  schedule:
+    # 03:17 UTC daily — outside the busiest hour.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Staging base URL, e.g. https://staging.example.com"
+        required: true
+        type: string
+      allow_writes:
+        description: "Run the write-capable tests (creates orders, uploads, races)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  # ── L1: static, dependency, and secret analysis ───────────────────────────
+  static:
+    name: Static and supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans the full history
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Source checks, dependency audit, and optional scanners
+        run: node security/scripts/static-scan.mjs --fail-on high
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-static-reports
+          path: security/reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ── L2: passive external checks ───────────────────────────────────────────
+  passive:
+    name: Passive external checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Nightly and on demand — NOT on every push.
+    #
+    # These probes read the live site, so they say something about
+    # production, not about the branch. Until the hardened policy is
+    # deployed they report the medium findings the ZAP baseline recorded,
+    # and a red job on every pull request is a red job nobody reads.
+    #
+    # The threshold is high for the same reason: the report is still
+    # written and uploaded as an artifact, so the findings are visible;
+    # only a high or critical result stops the build.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Passive header, CSP, CORS, and TLS checks
+        run: |
+          node security/scripts/passive-headers.mjs \
+            --target "${SECURITY_TARGET}" \
+            --fail-on high
+        env:
+          # A manual run may name a staging host; the schedule probes
+          # production.
+          SECURITY_TARGET: ${{ inputs.target || 'https://www.asellaorganic.com' }}
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-passive-reports
+          path: security/reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ── L3-L5: active assessment against staging ──────────────────────────────
+  active:
+    name: Active assessment (staging)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Bound to a protected environment so a release manager approves the run.
+    environment: staging
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Preflight
+        run: |
+          node security/scripts/preflight.mjs \
+            --target "${{ inputs.target }}" \
+            --active
+
+      - name: Active assessment
+        run: |
+          node security/scripts/run-all.mjs \
+            --target "${{ inputs.target }}" \
+            --active \
+            --only passive,auth,jwt,telegram,orders,uploads,exposure \
+            ${{ inputs.allow_writes && '--allow-writes' || '' }}
+        env:
+          SECURITY_RPS: "3"
+          SECURITY_FAIL_ON: high
+          SECURITY_ADMIN_USER: ${{ secrets.SECURITY_ADMIN_USER }}
+          SECURITY_ADMIN_PASS: ${{ secrets.SECURITY_ADMIN_PASS }}
+          SECURITY_MANAGER_USER: ${{ secrets.SECURITY_MANAGER_USER }}
+          SECURITY_MANAGER_PASS: ${{ secrets.SECURITY_MANAGER_PASS }}
+          SECURITY_EMPLOYEE_USER: ${{ secrets.SECURITY_EMPLOYEE_USER }}
+          SECURITY_EMPLOYEE_PASS: ${{ secrets.SECURITY_EMPLOYEE_PASS }}
+          SECURITY_STORE_MANAGER_USER: ${{ secrets.SECURITY_STORE_MANAGER_USER }}
+          SECURITY_STORE_MANAGER_PASS: ${{ secrets.SECURITY_STORE_MANAGER_PASS }}
+          SECURITY_CALL_CENTER_USER: ${{ secrets.SECURITY_CALL_CENTER_USER }}
+          SECURITY_CALL_CENTER_PASS: ${{ secrets.SECURITY_CALL_CENTER_PASS }}
+          SECURITY_DELIVERY_USER: ${{ secrets.SECURITY_DELIVERY_USER }}
+          SECURITY_DELIVERY_PASS: ${{ secrets.SECURITY_DELIVERY_PASS }}
+          SECURITY_AFFILIATE_USER: ${{ secrets.SECURITY_AFFILIATE_USER }}
+          SECURITY_AFFILIATE_PASS: ${{ secrets.SECURITY_AFFILIATE_PASS }}
+          SECURITY_VENDOR_USER: ${{ secrets.SECURITY_VENDOR_USER }}
+          SECURITY_VENDOR_PASS: ${{ secrets.SECURITY_VENDOR_PASS }}
+          SECURITY_TECH_SUPPORT_USER: ${{ secrets.SECURITY_TECH_SUPPORT_USER }}
+          SECURITY_TECH_SUPPORT_PASS: ${{ secrets.SECURITY_TECH_SUPPORT_PASS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.SECURITY_TELEGRAM_BOT_TOKEN }}
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-active-reports
+          path: security/reports/
+          if-no-files-found: ignore
+          retention-days: 30
