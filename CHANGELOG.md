@@ -1,5 +1,50 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-11-30b] — Every Addis Delivery Reaches the Group, and Linked Drivers Stop Being Asked to Link
+
+### The problem
+
+**Orders the delivery group never saw.** The rule in the entry below ("Delivery, Addis Ababa
+→ the delivery group") decided *inside Addis* from a list of sub-cities. Customers write a
+neighbourhood instead — `Kality`, `Ayat`, `Gerji`, `Megenagna`, `22`, `Piassa` — so a delivery
+order for a real Addis address that was not on the list fell through to the admin chat, while
+the dashboard counted it as a normal delivery. The group was never wrong; it was never asked.
+
+**A driver who had already linked, asked to link again.** When the private message to a driver
+failed, the group fallback always said "start a private chat with the bot and send /start",
+whatever the driver's state. A driver whose account was linked — and whose Telegram refused the
+DM, or who blocked the bot — read that as "you are not connected" and went through the link
+flow again.
+
+**"Internal server error" on every order page.** A backend process started before migrations
+070/071 had run answers 500 on `/api/orders`: the query names columns the database did not have
+yet, the route catches the error, and the dashboard shows zeros. Nothing in the log named the
+migration.
+
+### The change
+
+- `classifyOrderDestination` asks the opposite question: a delivery goes to the group unless the
+  city names a region (`Other Regions`, `Asella`, `Hawassa`, …) or abroad. An unrecognised
+  spelling stays with delivery, which can reject it, instead of vanishing into the admin chat.
+  The table in the entry below still holds for the cities it names; the gap was every Addis
+  spelling it did not.
+- `order_type` is trimmed and lower-cased, so `"Delivery"` and `" DELIVERY "` route like
+  `"delivery"`.
+- Telegram 429s are retried once with the `retry_after` Telegram asks for. If the group post
+  still fails, the order is copied to the admin chat labelled **Delivery Group Message Failed**
+  instead of being dropped, and the failure is logged with the order id.
+- `sendDetailsToAssignedDriver` reports *why* the DM failed. The Accept handler retries the
+  driver's linked chat id before falling back, and the fallback tells a linked driver that the
+  account is linked and links the Delivery Portal. Only an unlinked driver is asked to `/start`.
+- Startup checks the order schema and prints the missing migration file plus
+  `npm run db:migrate`, instead of leaving a 500 with no hint.
+
+### Notes for operators
+
+Migrations `070_order_tracking_token.sql` and `071_order_stock_status.sql` must be applied before
+this build serves traffic; the startup line says so if they were missed. A release runbook
+(zips, migration step, restart, functional checks) was prepared for this deploy.
+
 ## [2026-11-30] — Regional Orders Go to the Admin, Not the Delivery Group
 
 ### The problem
