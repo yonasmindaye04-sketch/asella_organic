@@ -11,6 +11,7 @@ const distDir = path.resolve(__dirname, '../dist');
 const distIndexPath = path.join(distDir, 'index.html');
 const htaccessPath = path.join(distDir, '.htaccess');
 const swPath = path.join(distDir, 'sw.js');
+const distTmaPath = path.join(distDir, 'tma.html');
 
 // 1. Generate CSP string
 import { createRequire } from 'module';
@@ -115,6 +116,162 @@ if (fs.existsSync(distIndexPath)) {
   }
 }
 
+// 2c. Sub-Resource Integrity for the resources the document references.
+//
+// ZAP reported "Sub-Resource Integrity Missing" on five third-party tags.
+// Without `integrity`, a compromised CDN — or a tampered copy of our own
+// asset — is executed by the browser as-is. The hash is computed over the
+// exact bytes that ship in dist/, at build time.
+//
+//   • Local files — hashed from the file in dist/ (the Vite bundles and the
+//     scripts copied from public/).
+//   • Remote files — hashed by fetching them during the build. A fetch
+//     failure (an offline build) skips the tag rather than shipping a hash
+//     that cannot match.
+//
+// A tag is only rewritten when the resource can be hashed with certainty.
+// A wrong hash is worse than no hash: the browser refuses the resource and
+// the page breaks.
+//
+// EXCEPTION — two remote resources are deliberately NOT hashed:
+//
+//   • fonts.googleapis.com — the css2 responses are not byte-stable: the
+//     unicode-range subsets come back in a different order on every
+//     request, so a hash taken from one response would break the
+//     stylesheet on the next. The host is pinned by CSP instead.
+//   • telegram.org/js/telegram-web-app.js — served unversioned (the `?v=1`
+//     is not a version pin), so any hash we publish breaks the Mini App
+//     the moment Telegram updates the file. The host is pinned by CSP
+//     instead.
+//
+// /critical.css gets a content-derived query string as well: it is a
+// stable path, so without it a cached copy could outlive the deploy that
+// changed it and the hash in the new HTML would no longer match.
+const SRI_ALGORITHM = 'sha384';
+const SRI_SKIP_HOSTS = new Set(['fonts.googleapis.com', 'telegram.org']);
+
+function sriHashForBuffer(buffer) {
+  return `${SRI_ALGORITHM}-${crypto.createHash(SRI_ALGORITHM).update(buffer).digest('base64')}`;
+}
+
+function sriHashForLocalFile(url) {
+  const clean = url.split('#')[0].split('?')[0];
+  if (!clean.startsWith('/')) return null;
+  const filePath = path.resolve(distDir, `.${clean}`);
+  // Never hash anything outside dist/.
+  if (!filePath.startsWith(path.resolve(distDir) + path.sep)) return null;
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
+  return sriHashForBuffer(fs.readFileSync(filePath));
+}
+
+async function sriHashForRemoteFile(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (SRI_SKIP_HOSTS.has(parsed.hostname)) return null;
+  try {
+    const response = await fetch(url, { redirect: 'follow' });
+    if (!response.ok) return null;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return sriHashForBuffer(buffer);
+  } catch {
+    // Offline build: skip the tag rather than guess a hash.
+    return null;
+  }
+}
+
+async function addSriToHtml(html) {
+  const tagRe = /<(script|link)\b[^>]*>/gi;
+  let out = '';
+  let cursor = 0;
+  let hashed = 0;
+  let skipped = 0;
+
+  for (const match of html.matchAll(tagRe)) {
+    const tag = match[0];
+    out += html.slice(cursor, match.index);
+
+    // Only the tags where `integrity` means something. An <link rel="icon">
+    // or <link rel="alternate"> is a hint, not a subresource the browser
+    // fetches into the page, so a hash there is noise.
+    const isScript = /^<script\b/i.test(tag);
+    const relMatch = tag.match(/\brel\s*=\s*"([^"]+)"/i) || tag.match(/\brel\s*=\s*'([^']+)'/i);
+    const rel = relMatch ? relMatch[1].toLowerCase() : '';
+    const isSubresource = isScript || rel === 'stylesheet' || rel === 'modulepreload';
+
+    const urlMatch =
+      tag.match(/\b(?:src|href)\s*=\s*"([^"]+)"/i) || tag.match(/\b(?:src|href)\s*=\s*'([^']+)'/i);
+    const url = urlMatch ? urlMatch[1] : null;
+
+    let integrity = null;
+    if (url && isSubresource && !/\bintegrity\b/i.test(tag)) {
+      if (url.startsWith('/')) {
+        integrity = sriHashForLocalFile(url);
+      } else if (/^https:\/\//i.test(url)) {
+        integrity = await sriHashForRemoteFile(url);
+      }
+    }
+
+    if (!integrity) {
+      if (url && isSubresource) skipped++;
+      out += tag;
+    } else {
+      // Build the tag once: the closing bracket is consumed by the
+      // replacement, so a second pass over the tail would not find it.
+      let newTag = tag.replace(/\s*\/?>$/, '');
+      newTag += ` integrity="${integrity}"`;
+      // A bare `crossorigin` (no value) is the common form Vite emits.
+      if (!/\bcrossorigin\b/i.test(tag)) {
+        // SRI is checked on a CORS-mode response, so the request needs the
+        // attribute. Same-origin resources pass the check without an
+        // Access-Control-Allow-Origin header.
+        newTag += ' crossorigin="anonymous"';
+      }
+      newTag += '>';
+      out += newTag;
+      hashed++;
+    }
+    cursor = match.index + tag.length;
+  }
+  out += html.slice(cursor);
+  return { html: out, hashed, skipped };
+}
+
+if (fs.existsSync(distIndexPath)) {
+  const indexHtml = fs.readFileSync(distIndexPath, 'utf8');
+
+  // Version the stable /critical.css path before hashing it, so a cached
+  // copy can never survive the deploy that changed the file.
+  let versionedHtml = indexHtml;
+  if (versionedHtml.includes('href="/critical.css"')) {
+    const cssPath = path.join(distDir, 'critical.css');
+    if (fs.existsSync(cssPath)) {
+      const contentHash = crypto.createHash('sha256')
+        .update(fs.readFileSync(cssPath))
+        .digest('hex')
+        .slice(0, 8);
+      versionedHtml = versionedHtml.replace(
+        'href="/critical.css"',
+        `href="/critical.css?v=${contentHash}"`
+      );
+    }
+  }
+
+  const result = await addSriToHtml(versionedHtml);
+  fs.writeFileSync(distIndexPath, result.html);
+  console.log(`✅ Added Sub-Resource Integrity to ${result.hashed} tag(s) in dist/index.html (${result.skipped} skipped).`);
+}
+
+if (fs.existsSync(distTmaPath)) {
+  const tmaHtml = fs.readFileSync(distTmaPath, 'utf8');
+  const result = await addSriToHtml(tmaHtml);
+  fs.writeFileSync(distTmaPath, result.html);
+  console.log(`✅ Added Sub-Resource Integrity to ${result.hashed} tag(s) in dist/tma.html (${result.skipped} skipped).`);
+}
+
 // 3. Update sw.js __VERSION__
 if (fs.existsSync(swPath)) {
   const hash = crypto.randomBytes(4).toString('hex');
@@ -185,7 +342,6 @@ if (fs.existsSync(distIndexPath)) {
 
 // The standalone Telegram Mini App has the same CSP constraint, so verify it
 // too. A violation here would break the bot store in production only.
-const distTmaPath = path.join(distDir, 'tma.html');
 if (fs.existsSync(distTmaPath)) {
   const tmaHtml = fs.readFileSync(distTmaPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
   const inlineScriptRe = /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/gi;

@@ -23,6 +23,10 @@ export default defineConfig([
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       'react-hooks/set-state-in-effect': 'off',
       'react-refresh/only-export-components': 'off',
+      // ZAP finding "Information Disclosure — Suspicious Comments": a TODO or
+      // FIXME in the source ends up in the shipped bundle. A warning (not an
+      // error) so an existing note does not break the build.
+      'no-warning-comments': ['warn', { terms: ['todo', 'fixme', 'xxx'], location: 'anywhere' }],
     },
   },
 ])

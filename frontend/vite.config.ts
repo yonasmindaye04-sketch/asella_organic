@@ -108,6 +108,10 @@ export default defineConfig({
         tma: 'tma.html',
       },
       output: {
+        // ZAP finding "Information Disclosure — Suspicious Comments": the
+        // bundle kept @license/@preserve banners. Rolldown keeps legal
+        // comments unless it is told not to.
+        legalComments: 'none',
         manualChunks(id) {
           if (id.includes('node_modules')) {
             // Isolate Lucide icons so they don't bloat the core react bundle

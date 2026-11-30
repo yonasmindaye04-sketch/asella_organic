@@ -900,3 +900,42 @@
     touch-action: manipulation;
   }
 }
+
+/* ── NProgress bar overrides ────────────────────────────────────────────
+   Moved out of a runtime <style> element in TopProgressBar.tsx: the
+   Content-Security-Policy has no 'unsafe-inline' in style-src, so an inline
+   style block is blocked by the browser. */
+#nprogress .bar {
+  background: var(--highland-gold, #D4AF37) !important;
+  height: 3px !important;
+}
+
+#nprogress .peg {
+  box-shadow: 0 0 10px var(--highland-gold, #D4AF37), 0 0 5px var(--highland-gold, #D4AF37) !important;
+}
+
+/* ── Label / input field rules ───────────────────────────────────────────
+   Moved out of a runtime <style> element in ProductsPage.tsx (same CSP
+   reason). */
+.label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 6px;
+}
+
+.input {
+  width: 100%;
+  padding: 10px 16px;
+  border-radius: 8px;
+  border: 1px solid #d1d5db;
+  outline: none;
+  font-size: 14px;
+}
+
+.input:focus {
+  border-color: #4ade80;
+}

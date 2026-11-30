@@ -1617,17 +1617,14 @@ export default function ProductsPage() {
     }
   }, [tabParam]);
 
-  // Shared inline styles as a single Tailwind class string approach — define in index.css:
+  // The .label / .input rules used to be a runtime <style> element here.
+  // The Content-Security-Policy blocks inline style blocks (style-src has no
+  // 'unsafe-inline'), so they live in index.css now.
   // .label { @apply block text-xs font-bold text-gray-600 uppercase tracking-wide mb-1.5; }
   // .input  { @apply w-full px-4 py-2.5 rounded-lg border border-gray-300 focus:border-[#4ade80] outline-none text-sm; }
 
   return (
     <DashboardLayout>
-      <style>{`
-        .label { display:block; font-size:11px; font-weight:700; color:#4b5563; text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px; }
-        .input  { width:100%; padding:10px 16px; border-radius:8px; border:1px solid #d1d5db; outline:none; font-size:14px; }
-        .input:focus { border-color:#4ade80; }
-      `}</style>
 
       <div className="max-w-7xl mx-auto py-6 px-4">
         {/* Page header */}

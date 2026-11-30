@@ -1,0 +1,104 @@
+/*
+ * critical.css
+ *
+ * The above-the-fold CSS that used to live in an inline <style> block in
+ * frontend/index.html. It is external so that the Content-Security-Policy
+ * does not need 'unsafe-inline' in style-src (ZAP finding "CSP: style-src
+ * 'unsafe-inline'" — see ZAP_MITIGATION_PLAN.md §2).
+ *
+ * frontend/scripts/postbuild.js adds the Sub-Resource Integrity hash of
+ * this file to the <link> tag in dist/index.html, so a tampered copy of
+ * this stylesheet is refused by the browser.
+ *
+ * The font files are self-hosted from fonts.gstatic.com, so the hero text
+ * renders immediately with no invisible-text period.
+ */
+
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 700 800;
+  font-display: swap;
+  src: url('https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJtEtqUYLknw.woff2') format('woff2');
+  ascent-override: 0.716;
+  descent-override: 0.207;
+  line-gap-override: 0.0;
+  size-adjust: 100%;
+}
+
+@font-face {
+  font-family: 'DM Sans';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('https://fonts.gstatic.com/s/dmsans/v17/rP2Yp2ywxg089UriI5-g4vlH9VoD8Cmcqbu0-K6z9mXg.woff2') format('woff2');
+  ascent-override: 0.716;
+  descent-override: 0.207;
+  line-gap-override: 0.0;
+  size-adjust: 100%;
+}
+
+@font-face {
+  font-family: 'DM Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('https://fonts.gstatic.com/s/dmmono/v16/aFTU7PB1QTsUX8KYthqQBK6PYK0.woff2') format('woff2');
+  ascent-override: 0.716;
+  descent-override: 0.207;
+  line-gap-override: 0.0;
+  size-adjust: 100%;
+}
+
+@font-face {
+  font-family: 'Material Symbols Outlined';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('https://fonts.gstatic.com/s/materialsymbolsoutlined/v382/kJF1BvYX7BgnkSrUwT8OhrdQw4oELdPIeeII9v6oDMzByHX9rA6RzaxHMPdY43zj-jCxv3fzvRNU22ZXGJpEpjC_1v-p_4MrImHCIJIZrDCvHOejbdhzrA.woff2') format('woff2');
+  ascent-override: 0.716;
+  descent-override: 0.207;
+  line-gap-override: 0.0;
+  size-adjust: 100%;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+#hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 90vh;
+}
+
+#hero h1 {
+  font-family: 'Outfit', sans-serif;
+  font-weight: 800;
+  line-height: 1.05;
+  margin-bottom: 1.5rem;
+}
+
+#hero .text-highland-gold {
+  color: #C5A059;
+}
+
+.font-heading {
+  font-family: 'Outfit', sans-serif;
+}
+
+.text-highland-gold {
+  color: #C5A059;
+}
