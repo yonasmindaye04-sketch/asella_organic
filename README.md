@@ -54,6 +54,14 @@ Configure environment variables in **cPanel -> Setup Node.js App** (not in `.env
   ```
   Set up TOTP two-factor authentication immediately upon initial sign-in.
 
+  A one-time code is accepted for the current 30 second step and for the
+  step on either side of it. The phone that shows the code and the server
+  that checks it keep their own clocks, and a code minted two seconds
+  before a step boundary is checked a second later - a verifier that only
+  accepted the current step would call that a wrong code (RFC 6238,
+  section 5.2). Brute force is not the way in: `/api` answers a caller
+  600 requests a minute.
+
 ### 3. Infrastructure & Security
 - **HTTPS Enforcement:** The site must be served strictly over HTTPS. Session cookies use `Secure` and `SameSite=Strict`.
 - **Process Manager:** Production backend is executed by Passenger (`dist/server.js`) under CloudLinux Node.js Selector (Node 24).

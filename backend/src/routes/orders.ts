@@ -184,7 +184,18 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
   }
 
   const { referral_code, items: itemInputs, ...fields } = parsed.data;
-  const orderId = `ORD-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${randomId(4)}`;
+
+  // The order id is a database key. It is shown to staff, printed on
+  // receipts and used in links, so it cannot be a secret - and for a
+  // long time it was also the thing that opened the public tracking
+  // endpoint. Eight random bytes (64 bits) instead of four (32 bits) is
+  // the minimum for an identifier that is not a capability.
+  const orderId = `ORD-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${randomId(8)}`;
+
+  // The tracking token IS the capability for the public tracking
+  // endpoint (ASE-2026-026). A UUIDv4 - 122 bits - is handed to the
+  // customer when the order is placed and is required to track it.
+  const trackingToken = crypto.randomUUID();
 
   let staffUserId = null;
   const token = req.cookies?.access_token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null);
@@ -268,13 +279,14 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     await connection.query(
       `INSERT INTO orders
          (id, source, customer_name, phone, location, city, gender, age_group,
-          order_type, status, total, notes, customer_id, delivery_date, payment_status, created_by_staff_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?)`,
+          order_type, status, total, notes, customer_id, delivery_date, payment_status, created_by_staff_id, tracking_token)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?)`,
       [
         orderId, fields.source, fields.customer_name, fields.phone,
         cleanLocation, cleanCity, fields.gender ?? null,
         fields.age_group ?? null, fields.order_type, total,
         fields.notes ?? null, customerId, fields.delivery_date ?? null, staffUserId,
+        trackingToken,
       ]
     );
 
@@ -428,7 +440,16 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     });
 
     log.info("Order created", { orderId, total, source: fields.source });
-    res.status(201).json({ success: true, data: { id: orderId, total } });
+
+    // The tracking token is returned once, here, to whoever placed the
+    // order. It is the only thing that opens the public tracking
+    // endpoint (ASE-2026-026), so it is not written to any log and not
+    // sent to any channel - the customer gets it on the page that
+    // confirms the order.
+    res.status(201).json({
+      success: true,
+      data: { id: orderId, total, tracking_token: trackingToken },
+    });
   } catch (err) {
     await connection.rollback();
     if (err instanceof OrderItemResolutionError) {
@@ -528,14 +549,35 @@ router.get("/track/:id", orderTrackRateLimit, async (req: Request, res: Response
     return;
   }
 
+  // ── The tracking token is the capability (ASE-2026-026) ────────────
+  //
+  // The order id is a database key. It is printed on receipts, shown to
+  // staff and typed into chat messages, so it cannot be the thing that
+  // opens a public endpoint: with 32 bits of randomness in the id, a
+  // key that gates the customer's phone, address and notes is a weak
+  // capability.
+  //
+  // The tracking token is a UUIDv4 handed to the customer when the
+  // order is placed. It is required here, and the order is not found
+  // without it - so a wrong token and an unknown order give the same
+  // answer, and the endpoint cannot be used to find out which order
+  // ids exist.
+  const rawToken = req.query.token;
+  const trackingToken = typeof rawToken === "string" ? rawToken.trim() : "";
+
+  if (!trackingToken) {
+    res.status(404).json({ success: false, error: "Order not found" });
+    return;
+  }
+
   try {
     const [orders] = await pool.query(
       `SELECT o.id, o.customer_name, o.phone, o.status, o.total, o.city, o.location,
               o.order_type, o.notes, o.created_at, o.updated_at, o.delivery_date
        FROM orders o
-       WHERE o.id = ? AND o.deleted_at IS NULL
+       WHERE o.id = ? AND o.tracking_token = ? AND o.deleted_at IS NULL
        LIMIT 1`,
-      [orderId]
+      [orderId, trackingToken]
     ) as [any[], any];
 
     const order = orders[0];

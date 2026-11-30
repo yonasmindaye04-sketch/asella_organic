@@ -201,6 +201,7 @@ const translations: Record<Language, Record<string, string>> = {
     'tracking.searching': 'Searching...',
     'tracking.trackBtn': 'Track',
     'tracking.notFound': 'No order was found for that ID. Check the order number and try again.',
+    'tracking.needToken': 'Open the tracking link from your order confirmation, or ask the shop for your tracking code. The order number on its own is no longer enough.',
     'tracking.errorMsg': 'Unable to track this order',
     'tracking.orderIdLabel': 'Order ID',
     'tracking.placedOnLabel': 'Placed On',

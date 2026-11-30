@@ -17,8 +17,9 @@
 import { Router, Request, Response } from "express";
 import bcrypt         from "bcryptjs";
 import crypto         from "crypto";
-import { generateSecret, generateURI, verifySync } from "otplib";
+import { generateSecret, generateURI } from "otplib";
 import { decryptSecret, encryptSecret, TwoFaKeyConfigError } from "../lib/secretBox.js";
+import { verifyTotp } from "../lib/totp.js";
 import qrcode         from "qrcode";
 import pool           from "../config/db.js";
 import { authenticate, authorise, invalidateUserStatusCache, revokeUserSessions } from "../middleware/auth.js";
@@ -1171,8 +1172,7 @@ router.post(
         return;
       }
 
-      const result = verifySync({ token, secret: decryptSecret(staff.two_factor_secret) });
-      const isValid = result.valid;
+      const isValid = verifyTotp(token, decryptSecret(staff.two_factor_secret));
       if (!isValid) {
         res.status(401).json({ success: false, error: "Invalid TOTP code. Please try again." });
         return;

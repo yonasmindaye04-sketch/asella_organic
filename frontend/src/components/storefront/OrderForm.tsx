@@ -193,8 +193,13 @@ const OrderForm: React.FC = () => {
       
       if (res.success && res.data) {
         toast(t('orderForm.successMessage'), 'success');
-        // Fetch full order via public tracking endpoint to get receipt data without 401
-        const fullOrder = await api.get<Order>(`/api/orders/track/${res.data.id}`);
+        // Fetch full order via public tracking endpoint to get receipt data without 401.
+        // The endpoint needs the tracking token (ASE-2026-026): the order id
+        // on its own is not a capability any more.
+        const trackingToken = String(res.data.tracking_token ?? '');
+        const fullOrder = await api.get<Order>(
+          `/api/orders/track/${res.data.id}${trackingToken ? `?token=${encodeURIComponent(trackingToken)}` : ''}`,
+        );
         if (fullOrder.success && fullOrder.data) {
           const order = fullOrder.data;
           setReceiptData({
