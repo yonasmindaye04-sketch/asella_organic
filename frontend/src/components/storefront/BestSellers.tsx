@@ -140,7 +140,6 @@ const ProductCard: React.FC<{ product: GroupedProduct }> = ({ product }) => {
 
         {/* Order button */}
         <button
-          disabled={isOutOfStock}
           onClick={(e) => {
             e.stopPropagation();
             dispatch(
@@ -153,13 +152,15 @@ const ProductCard: React.FC<{ product: GroupedProduct }> = ({ product }) => {
             );
           }}
           className={`flex items-center justify-center gap-1.5 w-full py-2 mt-auto font-mono font-bold text-[11px] rounded-lg uppercase tracking-widest transition-colors shadow-md ${
-            isOutOfStock 
-              ? 'bg-gray-200 text-gray-500 cursor-not-allowed dark:bg-gray-800 dark:text-gray-500' 
+            isOutOfStock
+              ? 'bg-amber-500 hover:bg-amber-400 text-obsidian'
               : 'bg-highland-gold hover:bg-highland-gold-light text-obsidian'
           }`}
         >
-          {isOutOfStock ? t('bestSellers.outOfStock') : t('bestSellers.buyNow')}
-          {!isOutOfStock && <span className="material-symbols-outlined text-[13px]">shopping_cart</span>}
+          {isOutOfStock ? t('bestSellers.backorder') : t('bestSellers.buyNow')}
+          <span className="material-symbols-outlined text-[13px]">
+            {isOutOfStock ? 'event_available' : 'shopping_cart'}
+          </span>
         </button>
       </div>
     </div>

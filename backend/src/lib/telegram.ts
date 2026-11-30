@@ -442,6 +442,56 @@ export async function sendAdminOrderAlert(
   });
 }
 
+/**
+ * Tell the admin chat that an accepted order is waiting for stock
+ * (migration 071).
+ *
+ * The order was NOT refused - the customer kept their order - so this
+ * is not an error. It is a restock instruction: the shop has to put
+ * these units on the shelf before the order can be delivered.
+ */
+export async function sendBackorderAlert(order: {
+  id: string;
+  customer_name?: string | null;
+  phone?: string | null;
+  city?: string | null;
+  items: { name: string; package_size: string; requested: number; available: number }[];
+}): Promise<void> {
+  const chatId = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  if (!chatId) return;
+
+  const lines = order.items
+    .map(
+      (item) =>
+        `- ${item.name} [${item.package_size}]: needed ${item.requested}, available ${item.available}`
+    )
+    .join("\n");
+
+  const text = [
+    `*[BACKORDER] Out of stock - Asella Organic*`,
+    `----------------------------------`,
+    ` *Order ID:* \`${escapeCodeSpan(order.id)}\``,
+    ` *Customer:* ${order.customer_name ?? "N/A"}`,
+    ` *Phone:* ${order.phone ?? "N/A"}`,
+    ` *City:* ${order.city ?? "N/A"}`,
+    `----------------------------------`,
+    ` *Waiting for stock:*`,
+    lines || "- N/A",
+    `----------------------------------`,
+    `_The order was accepted. Restock these items, then deliver the order as usual._`,
+  ].join("\n");
+
+  try {
+    await tg("sendMessage", {
+      chat_id:    chatId,
+      text,
+      parse_mode: "Markdown",
+    });
+  } catch (err) {
+    console.warn("[telegram] sendBackorderAlert failed", err);
+  }
+}
+
 export async function sendToDeliveryGroup(
   order: Record<string, unknown>
 ): Promise<number | null> {

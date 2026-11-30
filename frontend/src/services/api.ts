@@ -535,6 +535,11 @@ export interface Order {
     unit_price: number;
   }>;
   created_at:     string;
+  /** The capability for the full public tracking page (ASE-2026-026). */
+  tracking_token?: string;
+  /** 'reserved', or 'backordered' when the shelf could not cover it. */
+  stock_status?:     string;
+  backorder_items?:  Array<{ name: string; package_size: string; requested: number; available: number }> | null;
 }
 
 export const orders = {

@@ -103,21 +103,10 @@ export default function NewOrderPage() {
     e.preventDefault();
     setError(null);
 
-    // Out-of-stock check
-    const outOfStockItems = form.items.filter(item => {
-      if (!item.product_id) return false;
-      const group = groupedProducts.find(g => g.name === item.name);
-      if (!group) return false;
-      const variant = group.variants.find(v => v.id === item.product_id);
-      return variant && !isInStock(variant);
-    });
-    if (outOfStockItems.length > 0) {
-      setError(
-        `Out of stock: ${outOfStockItems.map(i => `${i.name} (${i.package_size})`).join(', ')}. ` +
-        `Please remove these items or choose a different product.`
-      );
-      return;
-    }
+    // Out-of-stock items are NOT a reason to refuse the order: the
+    // server accepts them as a backorder (migration 071) and tells the
+    // admin what to restock. The banner in the item row warns the
+    // cashier, which is enough.
 
     const zeroPriceItems = form.items.filter(i => i.unit_price === 0);
     if (zeroPriceItems.length > 0) {
@@ -387,7 +376,7 @@ export default function NewOrderPage() {
                         <div className="mt-2 flex items-center gap-2 px-3 py-2 bg-red-50 border border-red-200 rounded-lg">
                           <span className="text-red-500 text-base"></span>
                           <span className="text-xs font-bold text-red-600">
-                            Out of Stock — <span className="font-semibold">{item.name} ({item.package_size})</span> currently has no available stock. Please remove this item or choose a different product.
+                            Out of stock — <span className="font-semibold">{item.name} ({item.package_size})</span> has no stock on the shelf right now. The order will still be accepted as a backorder and the shop will be told to restock it.
                           </span>
                         </div>
                       )}

@@ -52,6 +52,20 @@ interface Order {
   referral_code_used?: string;
   items?: OrderItem[];
   history?: OrderHistory[];
+  /**
+   * The capability that opens the customer's full tracking page
+   * (ASE-2026-026). Staff need it to answer "I lost my link" - the
+   * customer cannot track the details without it.
+   */
+  tracking_token?: string;
+  /** 'reserved', or 'backordered' when the shelf could not cover it. */
+  stock_status?: string;
+  backorder_items?: Array<{
+    name: string;
+    package_size: string;
+    requested: number;
+    available: number;
+  }> | null;
 }
 
 const ORDER_STATUSES = ['Pending', 'Confirmed', 'Packed', 'In Transit', 'Delivered', 'Cancelled', 'Issue'];
@@ -185,6 +199,8 @@ const OrderTracking: React.FC = () => {
   // Drawer
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
+  /** "Copy link" feedback in the drawer (ASE-2026-026). */
+  const [trackingCopied, setTrackingCopied] = useState(false);
   const [updateStatus, setUpdateStatus] = useState('');
   const [updateNote, setUpdateNote] = useState('');
   const [updating, setUpdating] = useState(false);
@@ -951,6 +967,64 @@ const OrderTracking: React.FC = () => {
                     <div><label className="block text-[10px] font-extrabold uppercase tracking-wide text-[#607d66] mb-px">Placed By</label><span className="text-[13px] text-[#141c15] font-medium block">{selectedOrder.created_by_staff_name || '—'}</span></div>
                   </div>
                 </div>
+
+                {/* Out of stock: the order was accepted as a backorder
+                    (migration 071) and waits for a restock. */}
+                {selectedOrder.stock_status === 'backordered' && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wide flex items-center gap-1.5 text-amber-800 mb-1">
+                      <span className="material-symbols-outlined text-[14px]">inventory</span> Backorder - waiting for stock
+                    </div>
+                    <ul className="text-[12px] font-semibold list-inside list-disc">
+                      {(selectedOrder.backorder_items ?? []).map((item) => (
+                        <li key={`${item.name}-${item.package_size}`}>
+                          {item.name} ({item.package_size}): needed {item.requested}, available {item.available}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-[11px] text-amber-700 mt-1">
+                      The customer's order was accepted. Restock these items before delivering it.
+                    </p>
+                  </div>
+                )}
+
+                {/* Tracking link: what the customer needs for the full
+                    tracking page (ASE-2026-026). Without it the customer
+                    can only see the status. */}
+                {selectedOrder.tracking_token && (
+                  <div className="p-2.5 rounded-lg bg-[#f1f8f1] border border-[#ddeedd]">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#607d66] flex items-center gap-1.5 mb-1">
+                      <span className="material-symbols-outlined text-[#2e7d32] text-[14px]">link</span> Customer Tracking Link
+                    </div>
+                    <div className="text-[11px] font-mono break-all text-[#141c15]">
+                      {typeof window !== 'undefined'
+                        ? `${window.location.origin}/track/${selectedOrder.id}?token=${selectedOrder.tracking_token}`
+                        : `/track/${selectedOrder.id}?token=${selectedOrder.tracking_token}`}
+                    </div>
+                    <button
+                      onClick={async () => {
+                        const url = `${window.location.origin}/track/${selectedOrder.id}?token=${selectedOrder.tracking_token}`;
+                        try {
+                          await navigator.clipboard.writeText(url);
+                          setTrackingCopied(true);
+                          setTimeout(() => setTrackingCopied(false), 2000);
+                        } catch {
+                          // Clipboard can be blocked; the link is visible
+                          // above, so the staff can still select it.
+                        }
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 rounded-md border border-[#2e7d32] bg-white px-2 py-1 text-[11px] font-bold text-[#2e7d32] transition-colors hover:bg-[#2e7d32] hover:text-white"
+                    >
+                      <span className="material-symbols-outlined text-[13px]">
+                        {trackingCopied ? 'check' : 'content_copy'}
+                      </span>
+                      {trackingCopied ? 'Copied' : 'Copy link'}
+                    </button>
+                    <p className="text-[11px] text-[#607d66] mt-1">
+                      Send this link to the customer when they ask for their tracking code.
+                    </p>
+                  </div>
+                )}
 
                 {/* Affiliate Referral Block (for pickup & online orders) */}
                 {(selectedOrder.affiliate_name || selectedOrder.affiliate_code || selectedOrder.referral_code_used) && (

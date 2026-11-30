@@ -18,7 +18,12 @@ import { authenticate, authorise } from "../middleware/auth.js";
 import { require2FA }   from "../middleware/2fa.js";
 import { validate }     from "../middleware/validate.js";
 import { recordMovement } from "../lib/inventory.js";
-import { InsufficientStockError, releaseStock, reserveStock } from "../lib/stockReservation.js";
+import {
+  InsufficientStockError,
+  backorderedProductIds,
+  releaseStock,
+  reserveStockOrBackorder,
+} from "../lib/stockReservation.js";
 import { recordCustomerActivity, activityTypeForStatus } from "../lib/customerActivity.js";
 import { enqueueSms } from "../lib/smsQueue.js";
 import { formatOrderStatus, isNotifiableOrderStatus } from "../lib/smsTemplates.js";
@@ -29,6 +34,7 @@ import {
   UpdateItemsSchema,
 } from "../schemas/index.js";
 import {
+  sendBackorderAlert,
   sendSimpleMessage,
   sendTelegramToCustomer,
 } from "../lib/telegram.js";
@@ -238,7 +244,12 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     // single conditional UPDATE per product. The condition and the
     // increment are one statement, so two orders that race for the same
     // units cannot both win.
-    await reserveStock(
+    //
+    // A product that is out of stock does NOT refuse the order: the
+    // shelf being empty today should not lose the sale (migration 071).
+    // Whatever can be held is held, and the lines that could not be are
+    // recorded on the order as a backorder.
+    const backorderedItems = await reserveStockOrBackorder(
       connection,
       items.map((item) => ({
         productId:   item.product_id,
@@ -247,6 +258,7 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
         quantity:    item.quantity,
       }))
     );
+    const stockStatus = backorderedItems.length > 0 ? "backordered" : "reserved";
 
     const total = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
 
@@ -277,14 +289,16 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     await connection.query(
       `INSERT INTO orders
          (id, source, customer_name, phone, location, city, gender, age_group,
-          order_type, status, total, notes, customer_id, delivery_date, payment_status, created_by_staff_id, tracking_token)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?)`,
+          order_type, status, total, notes, customer_id, delivery_date, payment_status,
+          created_by_staff_id, tracking_token, stock_status, backorder_items)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
       [
         orderId, fields.source, fields.customer_name, fields.phone,
         cleanLocation, cleanCity, fields.gender ?? null,
         fields.age_group ?? null, fields.order_type, total,
         fields.notes ?? null, customerId, fields.delivery_date ?? null, staffUserId,
-        trackingToken,
+        trackingToken, stockStatus,
+        backorderedItems.length > 0 ? JSON.stringify(backorderedItems) : null,
       ]
     );
 
@@ -396,10 +410,28 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
       items,
     });
     void mirrorToSheets({ id: orderId, ...fields, total, items });
+    const backorderNote = backorderedItems.length > 0
+      ? ` These items are being restocked: ${backorderedItems
+          .map((item) => `${item.name} (${item.package_size})`)
+          .join(", ")}. We will let you know when they are ready.`
+      : "";
+
     void sendTelegramToCustomer({
       phone:   fields.phone,
-      message: `Hi ${fields.customer_name}, your order *${orderId}* has been received. Total: ETB ${total}.`,
+      message: `Hi ${fields.customer_name}, your order *${orderId}* has been received. Total: ETB ${total}.${backorderNote}`,
     });
+
+    // The order exists even though the shelf is empty, so somebody has
+    // to restock it. The backorder alert says what and how much.
+    if (backorderedItems.length > 0) {
+      void sendBackorderAlert({
+        id:            orderId,
+        customer_name: fields.customer_name,
+        phone:         fields.phone,
+        city:          cleanCity,
+        items:         backorderedItems,
+      });
+    }
 
     // Customer timeline: the opening movement. Written after commit
     // because recordCustomerActivity uses the pool, not this
@@ -425,7 +457,13 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     // confirms the order.
     res.status(201).json({
       success: true,
-      data: { id: orderId, total, tracking_token: trackingToken },
+      data: {
+        id:               orderId,
+        total,
+        tracking_token:   trackingToken,
+        stock_status:     stockStatus,
+        backordered_items: backorderedItems,
+      },
     });
   } catch (err) {
     await connection.rollback();
@@ -542,9 +580,56 @@ router.get("/track/:id", orderTrackRateLimit, async (req: Request, res: Response
   const rawToken = req.query.token;
   const trackingToken = typeof rawToken === "string" ? rawToken.trim() : "";
 
+  // ── No token: the order number still opens the STATUS ──────────────
+  //
+  // ASE-2026-026 removed the order id as the key to the customer's
+  // details (phone, address, notes). It did not remove the customer's
+  // ability to see where the parcel is: a customer who closed the
+  // confirmation page, or never had Telegram, has nothing else to type
+  // - and the receipt still prints the order id.
+  //
+  // So the id alone answers with the status and the timeline: the part
+  // of the answer that is on the parcel, not on the invoice. The token
+  // answers with everything. Nothing personal (name, phone, address,
+  // notes, items, total) leaves this endpoint without the token, and
+  // an unknown id is answered exactly like a wrong token.
   if (!trackingToken) {
-    res.status(404).json({ success: false, error: "Order not found" });
-    return;
+    try {
+      const [rows] = await pool.query(
+        `SELECT o.id, o.status, o.order_type, o.city,
+                o.created_at, o.updated_at, o.delivery_date
+           FROM orders o
+          WHERE o.id = ? AND o.deleted_at IS NULL
+          LIMIT 1`,
+        [orderId]
+      ) as [any[], any];
+
+      const order = rows[0];
+      if (!order) {
+        res.status(404).json({ success: false, error: "Order not found" });
+        return;
+      }
+
+      const [history] = await pool.query(
+        `SELECT new_status, created_at AS timestamp
+           FROM order_status_history
+          WHERE order_id = ?
+          ORDER BY created_at DESC`,
+        [orderId]
+      ) as [any[], any];
+
+      res.set("Cache-Control", "no-store");
+      res.json({
+        success: true,
+        data: { ...order, restricted: true, history },
+      });
+      return;
+    } catch (err) {
+      const log = createLogger(req);
+      log.error("Error in public order status lookup", err);
+      res.status(500).json({ success: false, error: "Internal server error. Please try again." });
+      return;
+    }
   }
 
   try {
@@ -579,6 +664,7 @@ router.get("/track/:id", orderTrackRateLimit, async (req: Request, res: Response
       [orderId]
     ) as [any[], any];
 
+    res.set("Cache-Control", "no-store");
     res.json({
       success: true,
       data: {
@@ -588,6 +674,7 @@ router.get("/track/:id", orderTrackRateLimit, async (req: Request, res: Response
         notes: stripReceiptFromNotes(order.notes),
         items,
         history,
+        restricted: false,
       },
     });
   } catch (err) {
@@ -602,6 +689,7 @@ const ORDER_SELECT_COLUMNS = `
   o.gender, o.age_group, o.order_type, o.franchise_type,
   o.status, o.payment_status, o.total, o.notes, o.customer_id,
   o.assigned_to, o.delivery_date, o.created_by_staff_id,
+  o.stock_status, o.backorder_items,
   o.created_at, o.updated_at
 `;
 
@@ -733,7 +821,7 @@ router.get(
     try {
       const isCostAuth = req.user?.role === "admin" || req.user?.role === "manager" || req.user?.role === "tech_support";
       const [orders] = await pool.query(
-        `SELECT ${ORDER_SELECT_COLUMNS}, su.full_name AS created_by_staff_name,
+        `SELECT ${ORDER_SELECT_COLUMNS}, o.tracking_token, su.full_name AS created_by_staff_name,
                 c.referral_code_used, ap.full_name AS affiliate_name, ap.referral_code AS affiliate_code
          FROM orders o
          LEFT JOIN staff_users su ON su.id = o.created_by_staff_id
@@ -859,7 +947,8 @@ router.patch(
       //
       // customer_id, telegram_chat_id, created_by_staff_id, and order_type
       const [currentRows] = await conn.query(
-        `SELECT status, phone, customer_name, customer_id, telegram_chat_id, total, created_by_staff_id, order_type
+        `SELECT status, phone, customer_name, customer_id, telegram_chat_id, total, created_by_staff_id, order_type,
+                backorder_items
          FROM orders WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
         [orderId]
       ) as [any[], any];
@@ -939,15 +1028,31 @@ router.patch(
         // The hold is consumed together with the stock: the units have
         // left the warehouse, so they are no longer held for this order
         // (ASE-2026-017).
+        //
+        // Lines that were backordered never took a hold (migration 071),
+        // so they are skipped: releasing them would give back units
+        // this order never had.
+        const notHeld = backorderedProductIds(current.backorder_items);
         await releaseStock(
           conn,
-          items.map((item: any) => ({
-            productId:   item.product_id,
-            name:        item.item_name,
-            packageSize: item.package_size,
-            quantity:    item.quantity,
-          }))
+          items
+            .filter((item: any) => !notHeld.has(item.product_id))
+            .map((item: any) => ({
+              productId:   item.product_id,
+              name:        item.item_name,
+              packageSize: item.package_size,
+              quantity:    item.quantity,
+            }))
         );
+
+        // The backorder is fulfilled, so the order is no longer waiting
+        // for a restock.
+        if (current.backorder_items) {
+          await conn.query(
+            `UPDATE orders SET stock_status = 'reserved', backorder_items = NULL WHERE id = ?`,
+            [orderId]
+          );
+        }
       } else if (
         current.status === "Delivered" &&
         status !== "Delivered"
@@ -1000,14 +1105,19 @@ router.patch(
           [orderId]
         ) as [any[], any];
 
+        // Lines that were backordered hold nothing (migration 071): only
+        // the lines the shelf actually covered give their hold back.
+        const notHeld = backorderedProductIds(current.backorder_items);
         await releaseStock(
           conn,
-          heldItems.map((item: any) => ({
-            productId:   item.product_id,
-            name:        item.item_name,
-            packageSize: item.package_size,
-            quantity:    item.quantity,
-          }))
+          heldItems
+            .filter((item: any) => !notHeld.has(item.product_id))
+            .map((item: any) => ({
+              productId:   item.product_id,
+              name:        item.item_name,
+              packageSize: item.package_size,
+              quantity:    item.quantity,
+            }))
         );
       }
 
@@ -1170,7 +1280,8 @@ router.patch(
 
       // 0. Fetch the order's current status — stock is only live once Delivered
       const [orderRows] = await connection.query(
-        `SELECT status, created_by_staff_id, order_type FROM orders WHERE id = ? AND deleted_at IS NULL`,
+        `SELECT status, created_by_staff_id, order_type, backorder_items
+           FROM orders WHERE id = ? AND deleted_at IS NULL`,
         [orderId]
       ) as [any[], any];
 
@@ -1227,17 +1338,26 @@ router.patch(
           [orderId]
         ) as [any[], any];
 
+        // Lines that were backordered never took a hold (migration
+        // 071): giving them back would release units this order never
+        // had.
+        const notHeld = backorderedProductIds(orderRows[0].backorder_items);
         await releaseStock(
           connection,
-          oldLines.map((item: any) => ({
-            productId:   item.product_id,
-            name:        item.item_name,
-            packageSize: item.package_size,
-            quantity:    item.quantity,
-          }))
+          oldLines
+            .filter((item: any) => !notHeld.has(item.product_id))
+            .map((item: any) => ({
+              productId:   item.product_id,
+              name:        item.item_name,
+              packageSize: item.package_size,
+              quantity:    item.quantity,
+            }))
         );
 
-        await reserveStock(
+        // The new lines are taken the same way a new order takes them:
+        // whatever fits is held, the rest is recorded as a backorder.
+        // An edit must not turn a waiting order into an error.
+        const shortfalls = await reserveStockOrBackorder(
           connection,
           items.map((item: any) => ({
             productId:   item.product_id,
@@ -1245,6 +1365,15 @@ router.patch(
             packageSize: item.package_size,
             quantity:    item.quantity,
           }))
+        );
+
+        await connection.query(
+          `UPDATE orders SET stock_status = ?, backorder_items = ? WHERE id = ?`,
+          [
+            shortfalls.length > 0 ? "backordered" : "reserved",
+            shortfalls.length > 0 ? JSON.stringify(shortfalls) : null,
+            orderId,
+          ]
         );
       }
 

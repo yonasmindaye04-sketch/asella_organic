@@ -2654,6 +2654,12 @@ export async function executeMockQuery(
       created_by_staff_id: params[13] || null,
       // The token that opens the public tracking endpoint (ASE-2026-026).
       tracking_token: params[14] || crypto.randomUUID(),
+      // Whether the stock was held for the order, or it is waiting for
+      // a restock (migration 071).
+      stock_status: params[15] || "reserved",
+      backorder_items: params[16]
+        ? (typeof params[16] === "string" ? JSON.parse(params[16]) : params[16])
+        : null,
       created_at: daysAgo(0),
       updated_at: daysAgo(0),
       deleted_at: null,

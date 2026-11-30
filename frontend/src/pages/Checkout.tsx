@@ -79,6 +79,9 @@ const Checkout: React.FC = () => {
     total:    number;
     // The token that opens the public tracking endpoint (ASE-2026-026).
     trackingToken: string;
+    // Items the shelf could not cover; the order waits for a restock
+    // (migration 071). The order was still accepted.
+    backordered: string[];
   } | null>(null);
 
   const [cartNotice, setCartNotice] = useState<string | null>(null);
@@ -114,10 +117,12 @@ const Checkout: React.FC = () => {
         // quantity: the cart can tell whether the item is available at
         // all, and the server checks the quantity when the order is
         // placed.
+        // Out of stock does NOT remove the item: the order is accepted
+        // as a backorder (migration 071), so the customer keeps the
+        // order and the confirmation says the item will follow.
         if (!isInStock(live)) {
           changed = true;
-          notices.push(`${item.name} (${item.package_size}) is currently out of stock and was removed.`);
-          return null;
+          notices.push(`${item.name} (${item.package_size}) is out of stock and will be ordered for restock.`);
         }
         const nextQty = item.quantity;
         if (livePrice !== item.unit_price) {
@@ -235,10 +240,17 @@ const Checkout: React.FC = () => {
       const trackingToken = String(data.data.tracking_token ?? '');
       if (trackingToken) saveTrackingToken(data.data.id, trackingToken);
 
+      const backordered: string[] = Array.isArray(data.data.backordered_items)
+        ? data.data.backordered_items.map(
+            (item: any) => `${item.name} (${item.package_size})`
+          )
+        : [];
+
       setConfirmation({
         orderId:      data.data.id,
         total:        Number(data.data.total ?? total),
         trackingToken,
+        backordered,
       });
       setCart([]);
       setIdempotencyKey(
@@ -246,7 +258,11 @@ const Checkout: React.FC = () => {
           ? crypto.randomUUID()
           : `chk-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       );
-      toast('Order placed successfully!');
+      toast(
+        backordered.length > 0
+          ? 'Order placed. Some items are out of stock and will follow after a restock.'
+          : 'Order placed successfully!'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Order failed';
       toast(msg);
@@ -278,6 +294,18 @@ const Checkout: React.FC = () => {
                 {confirmation.orderId}
               </p>
             </div>
+            {confirmation.backordered.length > 0 && (
+              <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-left">
+                <p className="text-sm font-semibold text-amber-900">
+                  These items are out of stock and will follow as soon as they are restocked:
+                </p>
+                <ul className="mt-2 list-inside list-disc text-sm text-amber-800">
+                  {confirmation.backordered.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="flex gap-3 justify-center">
               <Link
                 to={trackingLink(confirmation.orderId, confirmation.trackingToken)}
