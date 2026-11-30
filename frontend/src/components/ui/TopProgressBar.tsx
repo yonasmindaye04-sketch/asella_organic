@@ -20,15 +20,8 @@ export default function TopProgressBar() {
     };
   }, [location.pathname, location.search]);
 
-  return (
-    <style>{`
-      #nprogress .bar {
-        background: var(--highland-gold, #D4AF37) !important;
-        height: 3px !important;
-      }
-      #nprogress .peg {
-        box-shadow: 0 0 10px var(--highland-gold, #D4AF37), 0 0 5px var(--highland-gold, #D4AF37) !important;
-      }
-    `}</style>
-  );
+  // The NProgress overrides used to be a runtime <style> element. The
+  // Content-Security-Policy blocks inline style blocks, so they live in
+  // index.css now (see ZAP_MITIGATION_PLAN.md sec. 2).
+  return null;
 }

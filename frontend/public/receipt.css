@@ -1,0 +1,65 @@
+/*
+ * receipt.css
+ *
+ * Print stylesheet for the order receipt. It used to be an inline <style>
+ * element inside the print window (frontend/src/components/storefront/
+ * OrderReceipt.tsx), which the Content-Security-Policy blocks: a document
+ * opened with window.open() inherits the opener's CSP, so an inline style
+ * block in the print document is refused too.
+ *
+ * The print window now links this file instead. It is same-origin, so
+ * 'self' in style-src allows it.
+ *
+ * See ZAP_MITIGATION_PLAN.md §2.
+ */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Courier New', Courier, monospace;
+  background: #fff;
+  padding: 4px 6px;
+  width: 100%;
+}
+
+.receipt {
+  width: 100%;
+  max-width: 100%;
+  margin: 0 auto;
+}
+
+.no-break {
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+@media print {
+  body {
+    padding: 2px 4px;
+  }
+
+  @page {
+    margin: 3mm;
+    size: 80mm auto;
+  }
+
+  .receipt {
+    page-break-inside: avoid;
+    break-inside: avoid;
+    max-width: 100%;
+  }
+
+  .no-break {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+}

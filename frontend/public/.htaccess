@@ -103,22 +103,27 @@ ErrorDocument 404 /offline.html
   <FilesMatch "^(ai-catalog\.json|catalog\.json|ard\.json)$">
     Header set Content-Type "application/json"
     Header set Cache-Control "public, max-age=3600, stale-while-revalidate=86400"
-    Header set Access-Control-Allow-Origin "*"
   </FilesMatch>
   <FilesMatch "^(sitemap\.xml)$">
     Header set Content-Type "application/xml; charset=utf-8"
     Header set Cache-Control "public, max-age=3600, stale-while-revalidate=86400"
-    Header set Access-Control-Allow-Origin "*"
   </FilesMatch>
   <FilesMatch "^(llms\.txt|llms-full\.txt|robots\.txt)$">
     Header set Content-Type "text/plain; charset=utf-8"
     Header set Cache-Control "public, max-age=3600, stale-while-revalidate=86400"
-    Header set Access-Control-Allow-Origin "*"
   </FilesMatch>
-  # CORS for discovery files in .well-known
-  <FilesMatch "\.(json|txt|xml)$">
-    Header set Access-Control-Allow-Origin "*"
-  </FilesMatch>
+
+  # ── Cross-origin access to the agent metadata ────────────────────────────
+  # This used to be `Header set Access-Control-Allow-Origin "*"` on every
+  # .json/.txt/.xml file. A wildcard lets any site on the internet read the
+  # catalogue and the site map; ZAP reported it as a Cross-Domain
+  # Misconfiguration. The consumers are known, so they are named.
+  #
+  # A request without an Origin header (a server-side agent) is unaffected
+  # — CORS is a browser mechanism, so no ACAO header is needed for it.
+  SetEnvIfNoCase Origin "^https://(aistudio\.google\.com|gemini\.google\.com|chat\.openai\.com|chatgpt\.com|agents\.openai\.com|web\.telegram\.org)$" CORS_ALLOW_ORIGIN=%{Origin}e
+  Header set Access-Control-Allow-Origin "%{CORS_ALLOW_ORIGIN}e" env=CORS_ALLOW_ORIGIN
+  Header set Vary "Origin" env=CORS_ALLOW_ORIGIN
 </IfModule>
 
 # ── 4. Security headers ─────────────────────────────────────
@@ -148,6 +153,13 @@ ErrorDocument 404 /offline.html
 </FilesMatch>
 
 # ── 6. Content Security Policy ───────────────────────────────────
-<IfModule mod_headers.c>
-  Header set Content-Security-Policy "default-src 'self'; base-uri 'self'; form-action 'self'; script-src 'self' https://telegram.org https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; img-src 'self' data: https:; connect-src 'self' https://api.asellaorganic.com https://res.cloudinary.com https://i.ytimg.com https://lh3.googleusercontent.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; frame-src https://www.youtube.com https://youtube.com https://www.youtube-nocookie.com https://maps.google.com https://www.google.com; object-src 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org https://aistudio.google.com https://*.google.com https://*.run.app; upgrade-insecure-requests "
-</IfModule>
+# NO policy is set here on purpose.
+#
+# The policy is generated from csp-config.js by frontend/scripts/postbuild.js
+# and appended to dist/.htaccess at build time. This file used to carry its
+# own hand-written policy next to that generated one: Apache emitted both,
+# the browser enforced the intersection of the two, and the stricter (older,
+# wildcard-bearing) policy silently won while `npm run check-csp` still
+# reported success.
+#
+# `npm run check-csp` fails the build if there is not exactly one policy.

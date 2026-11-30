@@ -33,19 +33,7 @@ const OrderReceipt: React.FC<OrderReceiptProps> = ({ data, onClose }) => {
       <html>
       <head>
         <title>Receipt - ${data.orderId}</title>
-        <style>
-          * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { font-family: 'Courier New', Courier, monospace; background: #fff; padding: 4px 6px; width: 100%; }
-          .receipt { width: 100%; max-width: 100%; margin: 0 auto; }
-          .no-break { page-break-inside: avoid; break-inside: avoid; }
-          @media print {
-            body { padding: 2px 4px; }
-            @page { margin: 3mm; size: 80mm auto; }
-            .receipt { page-break-inside: avoid; break-inside: avoid; max-width: 100%; }
-            .no-break { page-break-inside: avoid; break-inside: avoid; }
-            img { max-width: 100% !important; height: auto !important; }
-          }
-        </style>
+        <link rel="stylesheet" href="/receipt.css" />
       </head>
       <body>${content.innerHTML}</body>
       </html>

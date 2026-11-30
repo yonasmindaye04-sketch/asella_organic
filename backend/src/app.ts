@@ -20,6 +20,8 @@ import { generalRateLimit } from "./middleware/rateLimit.js";
 import { requestId }        from "./middleware/requestId.js";
 import { idempotencyMiddleware } from "./middleware/idempotency.js";
 import { isBodyParseError, describeBodyParseError } from "./middleware/uploadError.js";
+import { redactResponse } from "./middleware/redactResponse.js";
+import { safeJson } from "./lib/redact.js";
 import { logger, createLogger } from "./lib/logger.js";
 import { isApplicationRoute } from "./lib/spaRoutes.js";
 import compression from "compression";
@@ -90,6 +92,36 @@ console.log(
     : "")
 );
 
+// ── 0b. Force HTTPS ───────────────────────────────────────────────────────────
+//
+// ZAP finding: "HTTPS Content Available via HTTP" (Low). The .htaccess
+// already redirects the static site and Cloudflare sets "Always Use HTTPS",
+// but the API answered plain HTTP too: an origin that serves the same
+// content over both schemes hands a downgrade attacker the cheaper half
+// of the connection.
+//
+// 308 (permanent, method-preserving) rather than 301 so that a POST is
+// not silently turned into a GET.
+//
+// Behind Cloudflare the request arrives over HTTP from the edge with
+// `x-forwarded-proto: https`, which is what `req.secure` reports once the
+// trust proxy is configured (TRUST_PROXY=1). A request that is already
+// secure is left alone.
+if (isProduction) {
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.secure || req.headers["x-forwarded-proto"] === "https") {
+      next();
+      return;
+    }
+    const host = req.headers.host;
+    if (!host) {
+      next();
+      return;
+    }
+    res.redirect(308, `https://${host}${req.originalUrl}`);
+  });
+}
+
 // ── 1. Security headers (helmet) — must be first ──────────────────────────────
 app.use(helmet({
   strictTransportSecurity: {
@@ -111,6 +143,34 @@ app.use(helmet({
     },
   },
 }));
+
+// ── 1a. Transport headers that do not depend on the request ────────────────
+//
+// ZAP findings: "Strict-Transport-Security Header Not Set" and
+// "X-Content-Type-Options Header Missing" (both Low, both on dynamic API
+// responses).
+//
+// Helmet only sets HSTS when the request is secure — behind Cloudflare
+// the edge forwards over HTTP, so the header was missing on responses
+// that were in fact served over HTTPS. Setting it here makes it
+// unconditional in production, which is what the browser needs to pin
+// the origin.
+//
+// `nosniff` is Helmet's default, but a route that writes its own
+// Content-Type (the upload handlers do) can end up with a body the
+// browser sniffs as something else. Setting it again on every response
+// makes that impossible.
+//
+// In development these are deliberately NOT set: HSTS on localhost pins
+// the browser to HTTPS for a year, and Chrome then refuses to talk to
+// the dev server at all.
+if (isProduction) {
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    next();
+  });
+}
 
 // ── 1b. Gzip / Brotli compression ────────────────────────────────────────────
 app.use(compression());
@@ -177,6 +237,12 @@ app.use(cors({
   exposedHeaders: ["x-request-id"],
   credentials:    true,
 }));
+
+// ── 2b. Strip Unix epochs from JSON responses ────────────────────────────────
+//
+// ZAP finding: "Timestamp Disclosure – Unix" (Low). See
+// backend/src/lib/redact.ts for what is stripped and what is not.
+app.use(redactResponse());
 
 // ── 3b. Strict Origin Checking (CSRF Defense-in-Depth) ──────────────────────
 
@@ -440,10 +506,13 @@ app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
 
   log.error(`Unhandled error on ${req.method} ${req.path}`, err);
   if (!res.headersSent) {
-    res.status(500).json({
+    // safeJson strips a numeric epoch from the error body and survives a
+    // circular payload, so the error handler cannot itself throw while
+    // handling an error.
+    res.status(500).json(safeJson({
       success: false,
       error: process.env.NODE_ENV === "production" ? "Internal server error" : err.message,
-    });
+    }));
   }
 });
 
