@@ -41,8 +41,10 @@ import {
 } from "./telegram.js";
 
 /**
- * The places that count as "inside Addis Ababa" — the city itself and
- * the sub-cities the storefront offers.
+ * The places that count as "inside Addis Ababa" — the city itself, the
+ * sub-cities, and the neighbourhoods customers actually write in the
+ * address ("Kality", "Ayat", "Megenagna"). Kept for display and for
+ * "is this Addis?" questions.
  */
 export const ADDIS_ABABA_MATCHERS = [
   "addis ababa",
@@ -57,8 +59,85 @@ export const ADDIS_ABABA_MATCHERS = [
   "gullele",
   "kolfe",
   "akaki",
+  "kality",
   "lideta",
   "lemi kura",
+  "ayat",
+  "gerji",
+  "megenagna",
+  "megnanaga",
+  "merkato",
+  "mexico",
+  "piassa",
+  "sarbet",
+  "cmc",
+  "jemo",
+  "semit",
+  "lafto",
+  "figa",
+  "betel",
+  "saris",
+  "kazanchis",
+  "lebu",
+  "shiro meda",
+  "gurd shola",
+  "bisrate gabriel",
+  "wello sefer",
+  "old airport",
+  "22 mazoria",
+] as const;
+
+/**
+ * The city values that mean "not Addis": the storefront's explicit
+ * "Other Regions" choice, and the regional towns customers typed before
+ * the dropdown existed.
+ *
+ * This used to be the other way round — an allow-list of Addis
+ * neighbourhoods — and every neighbourhood nobody had listed ("Kality",
+ * "Ayat", "22", "Megnanaga") was routed to the admin chat instead of the
+ * delivery group, so those orders were never announced to the drivers.
+ * Now the *regional* spellings are the list: an unrecognised city stays
+ * with delivery, who can reject it, rather than disappearing.
+ */
+export const REGIONAL_CITY_MARKERS = [
+  "other region",
+  "other regions",
+  "other city",
+  "other cities",
+  "regional",
+  "outside addis",
+  "abroad",
+] as const;
+
+/** Regional towns the delivery group does not cover. */
+export const REGIONAL_TOWNS = [
+  "asella",
+  "hawassa",
+  "awassa",
+  "adama",
+  "nazret",
+  "bishoftu",
+  "debre zeit",
+  "jimma",
+  "jima",
+  "bahir dar",
+  "gondar",
+  "mekele",
+  "dire dawa",
+  "harar",
+  "dessie",
+  "kombolcha",
+  "shashemene",
+  "arba minch",
+  "dilla",
+  "wolkite",
+  "woliso",
+  "ambo",
+  "jijiga",
+  "axum",
+  "debre markos",
+  "debre birhan",
+  "moyale",
 ] as const;
 
 /** What the order router decided to do with an order. */
@@ -96,6 +175,28 @@ export function isAbroadCity(city: unknown): boolean {
   return clean === "abroad" || clean.includes("abroad");
 }
 
+/**
+ * True when the city names a place the Addis delivery team does not
+ * cover: the explicit "Other Regions" choice, a regional town, or abroad.
+ * Everything else is treated as Addis — including a neighbourhood nobody
+ * has listed yet, which is the point (see REGIONAL_CITY_MARKERS).
+ */
+export function isRegionalCity(city: unknown): boolean {
+  const clean = normalizeCityName(city);
+  if (!clean) return false;
+  if (REGIONAL_CITY_MARKERS.some((marker) => clean.includes(marker))) return true;
+  return REGIONAL_TOWNS.some((town) => clean.includes(town));
+}
+
+/**
+ * The order type, lower-cased. The forms send "delivery"/"pickup", but
+ * the API also receives "Delivery", "DELIVERY" and "Store Pickup" from
+ * older clients and imports.
+ */
+function normalizeOrderType(orderType: unknown): string {
+  return typeof orderType === "string" ? orderType.trim().toLowerCase() : "";
+}
+
 /** True when the order is marked as a franchise/bulk order. */
 export function isFranchiseOrder(notes: unknown): boolean {
   return typeof notes === "string" && notes.includes("Franchise Type:");
@@ -117,19 +218,28 @@ export function classifyOrderDestination(input: OrderRoutingInput): OrderDestina
     return { kind: "admin_alert", label: "Abroad Order" };
   }
 
-  if (String(input.order_type ?? "") === "delivery") {
-    if (isAddisAbabaCity(input.city)) {
-      return { kind: "delivery_group" };
+  const type = normalizeOrderType(input.order_type);
+  const regional = isRegionalCity(input.city);
+
+  if (type.includes("delivery")) {
+    if (regional) {
+      return { kind: "admin_alert", label: "Other Region Delivery Order" };
     }
-    return { kind: "admin_alert", label: "Other Region Delivery Order" };
+    return { kind: "delivery_group" };
   }
 
   // A pickup. A regional pickup still needs someone to bring it, so the
   // admin is told; a pickup in Addis Ababa needs nobody.
-  if (!isAddisAbabaCity(input.city)) {
-    return { kind: "admin_alert", label: "Other Region Order" };
+  if (type.includes("pickup")) {
+    if (regional) {
+      return { kind: "admin_alert", label: "Other Region Order" };
+    }
+    return { kind: "none" };
   }
 
+  // A counter sale ("Online", "Phone", "Walk-in" were used as the order
+  // type by the old POS). It is already being handled at the counter -
+  // announcing it would send a driver to an order that is not there.
   return { kind: "none" };
 }
 
@@ -145,7 +255,22 @@ export interface OrderNotificationSenders {
 
 const defaultSenders: OrderNotificationSenders = {
   deliveryGroup(order) {
-    void sendToDeliveryGroup(order);
+    void sendToDeliveryGroup(order).then((messageId) => {
+      if (messageId !== null) return;
+
+      // An order nobody announced is an order nobody delivers. The group
+      // post can fail for reasons the caller cannot see (the bot was
+      // removed from the group, Telegram rate-limited it, the network
+      // blipped). The admin chat is the one channel that always exists,
+      // so the order goes there with a label that says what happened
+      // instead of disappearing.
+      console.error("[orderRouting] could not post the order to the delivery group", {
+        orderId: order.id,
+      });
+      if (process.env.TELEGRAM_DELIVERY_GROUP_ID) {
+        void sendAdminOrderAlert(order, "Delivery Group Message Failed");
+      }
+    });
   },
   adminAlert(order, label) {
     void sendAdminOrderAlert(order, label);

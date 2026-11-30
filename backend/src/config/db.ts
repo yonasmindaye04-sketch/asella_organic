@@ -97,6 +97,44 @@ const pool = {
   },
 };
 
+/**
+ * Columns the API reads that an older database will not have. Each one
+ * turns every order page into a bare "Internal server error": the query
+ * fails, the route catches it, and the dashboard shows zeros. The fix is
+ * a migration, not a code change, so name it at startup.
+ */
+const REQUIRED_ORDER_COLUMNS: Array<{ column: string; migration: string }> = [
+  { column: "tracking_token", migration: "070_order_tracking_token.sql" },
+  { column: "stock_status", migration: "071_order_stock_status.sql" },
+  { column: "backorder_items", migration: "071_order_stock_status.sql" },
+];
+
+/** Say loudly which migration the connected database is missing. */
+export async function warnOnMissingOrderColumns(): Promise<void> {
+  if (useMockDb) return;
+  try {
+    const [rows] = await pool.query(
+      `SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'`
+    ) as [Array<{ name: string }>, unknown];
+
+    // No orders table at all: a fresh database, the migrations run next.
+    if (!rows.length) return;
+
+    const present = new Set(rows.map((row) => row.name));
+    const missing = REQUIRED_ORDER_COLUMNS.filter((entry) => !present.has(entry.column));
+    if (!missing.length) return;
+
+    const columns = missing.map((entry) => entry.column).join(", ");
+    const migrations = [...new Set(missing.map((entry) => entry.migration))].join(", ");
+    console.error(
+      `[db] the orders table is missing ${columns} (${migrations}).\n` +
+        `     Order pages will answer 500 until the migration runs: npm run db:migrate`
+    );
+  } catch (error) {
+    console.warn("[db] could not check the order schema:", (error as Error)?.message ?? error);
+  }
+}
 export const testConnection = async (): Promise<void> => {
   try {
     const connection = await pool.getConnection();

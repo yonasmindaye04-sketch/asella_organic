@@ -10,6 +10,7 @@ import { sendMorningBriefing, initBotConfiguration } from "./lib/telegram.js";
 import { sendWeeklyAffiliateReports } from "./scripts/affiliate-report-cron.js";
 import { startSmsDispatcher, stopSmsDispatcher } from "./lib/smsQueue.js";
 import { reencryptPlaintextTwoFaSecrets } from "./lib/twoFaSecrets.js";
+import { warnOnMissingOrderColumns } from "./config/db.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -17,6 +18,11 @@ const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`\n Asella Organic Full-Stack Server running`);
   console.log(`   http://0.0.0.0:${PORT}`);
   console.log(`   http://0.0.0.0:${PORT}/api/health\n`);
+
+  // A database migrated before this code was deployed answers 500 on every
+  // order page. Say which migration is missing instead of leaving the
+  // dashboard blank.
+  void warnOnMissingOrderColumns();
 
   // Asynchronously synchronize bot commands, descriptions, and menu button
   void initBotConfiguration();
