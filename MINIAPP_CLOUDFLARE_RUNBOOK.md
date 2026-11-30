@@ -914,6 +914,18 @@ Fixed by folding every needed directive into `csp-config.js` and deleting the ha
 
 > Note `check-csp` still cannot *detect* a duplicate — its regex is `Header set Content-Security-Policy` (`frontend/scripts/check-csp.js:28`), which does not match `Header always set …`. It validates the generated header only. Don't reintroduce a hand-written CSP.
 
+**Regressed and fixed again (2026-11-30).** A hand-written CSP reappeared in `frontend/public/.htaccess`, so the build emitted two policies again and `npm run check-csp` failed ("Expected exactly one … found 2"). The fix from this section had lived in a commit that was not on the current `main` line, so it was lost in a history rewrite and came back with the `f990461` ZAP-hardening work.
+
+Two guards keep it fixed:
+
+- `frontend/scripts/postbuild.js` now **removes** any CSP header already in
+  `dist/.htaccess` before appending the one generated from `csp-config.js`, so
+  a duplicate is impossible even if someone re-adds a hand-written header.
+- The **"Content Security Policy check"** step in `.github/workflows/ci.yml`
+  runs `npm run check-csp --workspace=frontend` after the production build.
+  CI previously never ran it, which is how the duplicate reached `main` with
+  every other gate green.
+
 ### 11.3 Cloudflare Pages will not work as-is
 
 - `.htaccess` is completely ignored by Pages, so `/telegram-store` and `/tma` never rewrite. Use `/tma.html`, or add a `_redirects` file.

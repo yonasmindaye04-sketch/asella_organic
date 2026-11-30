@@ -121,6 +121,15 @@ jobs:
         env:
           VITE_API_URL: http://localhost:3001
 
+      # Fails the build when dist/.htaccess carries more than one
+      # Content-Security-Policy header. Two headers means browsers enforce
+      # the intersection of both policies and the stricter one silently
+      # wins, which is what broke YouTube embeds and Cloudflare Insights in
+      # production. The build itself cannot catch this, so it is checked
+      # here. See MINIAPP_CLOUDFLARE_RUNBOOK.md section 11.2.
+      - name: Content Security Policy check
+        run: npm run check-csp --workspace=frontend
+
       - name: Frontend tests
         run: npm test --workspace=frontend
 
