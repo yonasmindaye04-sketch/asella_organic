@@ -1,0 +1,219 @@
+/**
+ * backend/tests/unit/order-routing.test.ts
+ * Asella Organic — order routing tests
+ *
+ * The rule: a delivery in Addis Ababa goes to the delivery group; a
+ * delivery to another region or abroad, and any franchise order, goes to
+ * the admin for manual processing and stops there.
+ *
+ * See backend/src/lib/orderRouting.ts.
+ */
+
+import { describe, it, expect } from "@jest/globals";
+import {
+  ADDIS_ABABA_MATCHERS,
+  classifyOrderDestination,
+  isAbroadCity,
+  isAddisAbabaCity,
+  isFranchiseOrder,
+  normalizeCityName,
+  notifyOrderDestination,
+  routeOrderNotifications,
+  type OrderNotificationSenders,
+} from "../../src/lib/orderRouting.js";
+
+/** Records what was sent where. */
+function recorders() {
+  const calls: { channel: string; label?: string }[] = [];
+  const senders: OrderNotificationSenders = {
+    deliveryGroup() {
+      calls.push({ channel: "delivery_group" });
+    },
+    adminAlert(_order, label) {
+      calls.push({ channel: "admin_alert", label });
+    },
+    adminFranchise() {
+      calls.push({ channel: "admin_franchise" });
+    },
+  };
+  return { calls, senders };
+}
+
+describe("normalizeCityName", () => {
+  it("lower-cases and collapses whitespace", () => {
+    expect(normalizeCityName("  Addis   Ababa ")).toBe("addis ababa");
+  });
+
+  it("copes with a missing city", () => {
+    expect(normalizeCityName(undefined)).toBe("");
+    expect(normalizeCityName(null)).toBe("");
+    expect(normalizeCityName(42)).toBe("");
+  });
+});
+
+describe("isAddisAbabaCity", () => {
+  it("accepts the city and its sub-cities", () => {
+    for (const city of ["Addis Ababa", "addis abeba", "Bole", "Yeka", "Akaki", "Finfinne"]) {
+      expect(isAddisAbabaCity(city)).toBe(true);
+    }
+  });
+
+  it("rejects the other regions and abroad", () => {
+    expect(isAddisAbabaCity("Other Regions")).toBe(false);
+    expect(isAddisAbabaCity("Abroad")).toBe(false);
+    expect(isAddisAbabaCity("Adama")).toBe(false);
+  });
+
+  it("rejects an empty city", () => {
+    expect(isAddisAbabaCity("")).toBe(false);
+    expect(isAddisAbabaCity(undefined)).toBe(false);
+  });
+
+  it("knows its own matchers", () => {
+    expect(ADDIS_ABABA_MATCHERS.length).toBeGreaterThan(0);
+  });
+});
+
+describe("isAbroadCity", () => {
+  it("accepts abroad", () => {
+    expect(isAbroadCity("Abroad")).toBe(true);
+    expect(isAbroadCity("abroad")).toBe(true);
+  });
+
+  it("rejects the domestic regions", () => {
+    expect(isAbroadCity("Addis Ababa")).toBe(false);
+    expect(isAbroadCity("Other Regions")).toBe(false);
+  });
+});
+
+describe("isFranchiseOrder", () => {
+  it("recognises the franchise marker in the notes", () => {
+    expect(isFranchiseOrder("Franchise Type: East")).toBe(true);
+  });
+
+  it("ignores ordinary notes", () => {
+    expect(isFranchiseOrder("please deliver after 3pm")).toBe(false);
+    expect(isFranchiseOrder(undefined)).toBe(false);
+  });
+});
+
+describe("classifyOrderDestination", () => {
+  it("routes an Addis Ababa delivery to the delivery group", () => {
+    expect(
+      classifyOrderDestination({ city: "Addis Ababa", order_type: "delivery" })
+    ).toEqual({ kind: "delivery_group" });
+  });
+
+  it("routes a regional delivery to the admin, not to the group", () => {
+    expect(
+      classifyOrderDestination({ city: "Other Regions", order_type: "delivery" })
+    ).toEqual({ kind: "admin_alert", label: "Other Region Delivery Order" });
+  });
+
+  it("routes an abroad delivery to the admin", () => {
+    expect(
+      classifyOrderDestination({ city: "Abroad", order_type: "delivery" })
+    ).toEqual({ kind: "admin_alert", label: "Abroad Order" });
+  });
+
+  it("routes a regional pickup to the admin", () => {
+    expect(
+      classifyOrderDestination({ city: "Other Regions", order_type: "pickup" })
+    ).toEqual({ kind: "admin_alert", label: "Other Region Order" });
+  });
+
+  it("announces nothing for a pickup in Addis Ababa", () => {
+    expect(
+      classifyOrderDestination({ city: "Addis Ababa", order_type: "pickup" })
+    ).toEqual({ kind: "none" });
+  });
+
+  it("sends a franchise order to the admin whatever the city", () => {
+    expect(
+      classifyOrderDestination({
+        city: "Addis Ababa",
+        order_type: "delivery",
+        notes: "Franchise Type: East",
+      })
+    ).toEqual({ kind: "admin_franchise" });
+  });
+});
+
+describe("notifyOrderDestination", () => {
+  it("uses exactly one channel", () => {
+    const { calls, senders } = recorders();
+    const order = { id: "ORD-1", city: "Other Regions", order_type: "delivery" };
+
+    notifyOrderDestination(
+      order,
+      classifyOrderDestination({ city: order.city, order_type: order.order_type }),
+      senders
+    );
+
+    expect(calls).toEqual([{ channel: "admin_alert", label: "Other Region Delivery Order" }]);
+    expect(calls.some((c) => c.channel === "delivery_group")).toBe(false);
+  });
+
+  it("sends an Addis Ababa delivery to the group and nowhere else", () => {
+    const { calls, senders } = recorders();
+    const order = { id: "ORD-2", city: "Addis Ababa", order_type: "delivery" };
+
+    notifyOrderDestination(
+      order,
+      classifyOrderDestination({ city: order.city, order_type: order.order_type }),
+      senders
+    );
+
+    expect(calls).toEqual([{ channel: "delivery_group" }]);
+  });
+
+  it("says nothing for a pickup in Addis Ababa", () => {
+    const { calls, senders } = recorders();
+    const order = { id: "ORD-3", city: "Addis Ababa", order_type: "pickup" };
+
+    notifyOrderDestination(
+      order,
+      classifyOrderDestination({ city: order.city, order_type: order.order_type }),
+      senders
+    );
+
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("routeOrderNotifications", () => {
+  it("never sends a regional order to the delivery group", () => {
+    const { calls, senders } = recorders();
+
+    const destination = routeOrderNotifications(
+      { id: "ORD-4", city: "Other Regions", order_type: "delivery" },
+      senders
+    );
+
+    expect(destination.kind).toBe("admin_alert");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].channel).toBe("admin_alert");
+  });
+
+  it("never sends an abroad order to the delivery group", () => {
+    const { calls, senders } = recorders();
+
+    routeOrderNotifications(
+      { id: "ORD-5", city: "Abroad", order_type: "delivery" },
+      senders
+    );
+
+    expect(calls.map((c) => c.channel)).toEqual(["admin_alert"]);
+  });
+
+  it("sends an Addis Ababa delivery to the group", () => {
+    const { calls, senders } = recorders();
+
+    routeOrderNotifications(
+      { id: "ORD-6", city: "Addis Ababa", order_type: "delivery" },
+      senders
+    );
+
+    expect(calls.map((c) => c.channel)).toEqual(["delivery_group"]);
+  });
+});

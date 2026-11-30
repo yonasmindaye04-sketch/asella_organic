@@ -170,10 +170,11 @@ export function formatGroupDeliveryMessage(order: Record<string, any>): string {
         .toLocaleString("en-GB", { timeZone: "Africa/Addis_Ababa" })
         .replace(",", "");
 
-  const regionalTag = order.is_regional ? " [Regional Delivery]" : "";
-
+  // No regional tag: a regional order is not posted to this group at all.
+  // It goes to the admin for manual processing — see
+  // backend/src/lib/orderRouting.ts.
   return [
-    `*New Delivery Order${escapeMarkdown(regionalTag)}*`,
+    `*New Delivery Order*`,
     `----------------------------------`,
     `*Order:* ${escapeMarkdown(String(order.id ?? "N/A"))}`,
     `*City:* ${escapeMarkdown(String(order.city ?? "Addis Ababa"))}`,

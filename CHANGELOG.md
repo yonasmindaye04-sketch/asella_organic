@@ -1,5 +1,45 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-11-30] — Regional Orders Go to the Admin, Not the Delivery Group
+
+### The problem
+A delivery order for "Other Regions" was posted to the delivery group **and** to the
+admin chat. The admin's message ended with "_This order requires manual processing —
+not routed to delivery group._", so the message and the behaviour contradicted each
+other, and the behaviour was the one that was wrong: a delivery group can deliver in
+Addis Ababa, but it cannot deliver to another region.
+
+The Telegram bot (`/order`) and the Telegram Mini App were worse: they posted **every**
+delivery order to the group, whatever the region, and notified nobody else.
+
+### The change
+One rule, in one place (`backend/src/lib/orderRouting.ts`), used by all three order
+paths — the storefront/dashboard API, the bot and the Mini App:
+
+| Order | Goes to |
+|---|---|
+| Delivery, Addis Ababa (or Bole, Yeka, Akaki, …) | the delivery group |
+| Delivery, another region | the admin chat — "Other Region Delivery Order" |
+| Delivery, abroad | the admin chat — "Abroad Order" |
+| Pickup, another region | the admin chat — "Other Region Order" |
+| Pickup, Addis Ababa | nobody — no delivery to arrange |
+| Franchise / bulk order | the admin chat |
+
+Exactly one channel is used per order. The `[Regional Delivery]` tag is gone from the
+group message, because a regional order no longer reaches the group.
+
+### Why it is in one place now
+The rule used to live inline in `routes/orders.ts`, and the two Telegram paths had no
+region logic at all — three paths, three behaviours, and only the API one had an admin
+alert. The city names also arrive in many shapes ("Addis Ababa", "addis abeba",
+"Bole"), so the matching lives with the rule now.
+
+### History
+The behaviour on 2026-11-24 ("Universal Regional Routing", 2026-08-04, and again in
+`40dc2a3`) posted every delivery order to the group. Before that, a regional delivery
+went to the admin only, and the admin message described that behaviour accurately.
+This change restores the earlier behaviour and makes all three order paths agree.
+
 ## [2026-10-07i] — Icon Proportionality Pass & Header Mark Removal
 
 ### 1. Pointed header mark removed
