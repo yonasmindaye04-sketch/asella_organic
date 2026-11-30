@@ -44,7 +44,24 @@ if (fs.existsSync(htaccessPath)) {
 `;
   }
 
-  // Add CSP Header
+  // Add CSP Header (the generated one from csp-config.js).
+  //
+  // Any CSP already present in the file is REMOVED first, so dist/.htaccess
+  // can never end up with two Content-Security-Policy headers. Apache emits
+  // both and browsers enforce the intersection of multiple policies, so the
+  // stricter one silently wins — that is what broke YouTube embeds and the
+  // Cloudflare Insights script in production. See MINIAPP_CLOUDFLARE_RUNBOOK.md
+  // section 11.2, and `npm run check-csp`, which requires exactly one.
+  const cspHeaderPattern = /^[ \t]*Header (?:always )?set Content-Security-Policy.*$/gm;
+  const handWrittenCsp = (htaccessContent.match(cspHeaderPattern) || []).length;
+  if (handWrittenCsp > 0) {
+    console.warn(`Removed ${handWrittenCsp} hand-written CSP header(s) from dist/.htaccess — the generated one from csp-config.js is the only policy.`);
+  }
+  htaccessContent = htaccessContent.replace(cspHeaderPattern, '');
+  // Drop the section heading and any wrapper the removed header left empty.
+  htaccessContent = htaccessContent.replace(/^[ \t]*#[ \t]*──[ \t]*6\.[ \t]*Content Security Policy[^\n]*\n/gm, '');
+  htaccessContent = htaccessContent.replace(/<IfModule mod_headers\.c>\s*<\/IfModule>\n?/g, '');
+
   htaccessContent += `\n
 # ── 6. Content Security Policy ───────────────────────────────────
 <IfModule mod_headers.c>
