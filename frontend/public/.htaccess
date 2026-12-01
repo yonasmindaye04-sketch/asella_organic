@@ -107,6 +107,20 @@ AddType font/ttf   .ttf
     Header set Cache-Control "no-cache, must-revalidate"
   </FilesMatch>
 
+  # URL-stable helpers — never let an edge or a browser pin them.
+  #
+  # /sw.js, /async-css.js, /polyfills.js, /critical.css and the two font
+  # stylesheets keep the same path across deploys while their bytes change.
+  # The 1-month ExpiresByType above (and Cloudflare's default TTL for .js and
+  # .css) pinned the old copy for 30 days; index.html then referenced the file
+  # with the SRI hash of the *new* bytes, the browser refused the old ones, and
+  # async-css.js — the script that turned the font preloads into stylesheets —
+  # never ran. Every icon on the site fell back to the word "menu".
+  <FilesMatch "^(sw|async-css|polyfills)\.js$|^(critical|text|icons)\.css$">
+    Header set Cache-Control "no-cache, must-revalidate"
+    Header unset Expires
+  </FilesMatch>
+
   # Agent-readable metadata. These previously fell through to the default
   # Expires rules and stayed DYNAMIC. Setting explicit caching allows fast
   # agentic discovery without latency timeouts.

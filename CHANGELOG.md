@@ -1,5 +1,51 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-01] — The Other Half of the Icon Bug: Cloudflare Was Serving Last Week's Helper Files
+
+### The problem
+
+**Self-hosting the fonts was necessary and not enough.** The icons were still words on the phones
+and on a PC that had never opened the site, and it was not the device holding old data.
+
+`index.html` carries an SRI hash for `/async-css.js`. That file keeps the same URL across deploys,
+and `.htaccess` told Cloudflare to keep every `.js` and `.css` for **thirty days**
+(`max-age=2592000`). The edge kept replaying a copy from 19 days earlier; the hash in the fresh HTML
+did not match; the browser blocked the script with `None of the "sha384" hashes … match`; and
+`async-css.js` is the script that turned the two font `<link rel="preload" as="style">` tags into
+stylesheets. They were never activated, so no `@font-face` existed and every
+`<span class="material-symbols-outlined">menu</span>` painted the word `menu` again — exactly where
+the button label sits.
+
+A private window that happened to receive a fresh edge copy rendered perfectly, which is why this
+read as a device problem. `curl -sI` settled it: `/async-css.js` answered `cf-cache-status: HIT`,
+`age: 1643167`, and its bytes no longer matched the hash.
+
+The same request also exposed a service worker bug: its fetch handler could pass `undefined` to
+`respondWith()` (`A ServiceWorker passed a promise … that resolved with a non-Response value`),
+killing the request instead of falling through to the network.
+
+### The change
+
+- The font stylesheets are plain `<link rel="stylesheet">` in `index.html`. Two small same-origin
+  files are not worth a failure mode that depends on a script running.
+- `postbuild.js` appends `?v=<sha256 of the file>` to every URL-stable file (`critical.css`,
+  `polyfills.js`, `async-css.js`, `/fonts/text.css`, `/fonts/icons.css`, the manifest) **before**
+  computing SRI. Each build now has its own cache key, so the edge cannot pair yesterday's bytes
+  with today's hash. A device still running the old service worker sends the unknown `?v=` URL to
+  the network, so the fix lands on the first reload — no cache clearing.
+- `.htaccess` marks those files `no-cache, must-revalidate` and drops their `Expires`, so the edge
+  stops pinning them for a month.
+- `sw.js` never caches those paths, never stores an HTML SPA fallback under a `.css`/`.js`/`.woff2`
+  key (it checks the response content type against the request destination), and can no longer pass
+  `undefined` to `respondWith()`.
+
+### Verification
+
+`curl` the site: `polyfills.js?v=…` and `fonts/icons.css?v=…` are in the HTML, each hash matches
+its file, `polyfills.js` reports `no-cache, must-revalidate`. In a private window the header icons
+are glyphs, `document.fonts.check('24px "Material Symbols Outlined"')` is `true`, and the console
+has no SRI or service-worker errors.
+
 ## [2026-11-30c] — The Icons Stop Being Words: Every Font Moves Off Google
 
 ### The problem

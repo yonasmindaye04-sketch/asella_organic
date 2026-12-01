@@ -149,16 +149,19 @@
          "shopping_bag"), which then overlapped the button labels. -->
     <link rel="preload" as="font" type="font/woff2" href="/fonts/QGYvz_MVcBeNP4NJtEtq.woff2" crossorigin>
 
-    <!-- Non-render-blocking font stylesheets via preload + async activation script -->
-    <link rel="preload" as="style" href="/fonts/text.css" />
-    <link rel="preload" as="style" href="/fonts/icons.css" />
-    <noscript>
-      <link rel="stylesheet" href="/fonts/text.css" />
-      <link rel="stylesheet" href="/fonts/icons.css" />
-    </noscript>
+    <!-- Font stylesheets are real <link rel="stylesheet"> tags, not
+         preloads. A preload only becomes a stylesheet when async-css.js runs,
+         and that script is a stable URL that Cloudflare holds for 30 days: the
+         moment its bytes changed, the SRI hash in index.html stopped matching,
+         the browser blocked it, the preloads were never activated, and every
+         Material Symbols ligature fell back to the word — "menu",
+         "shopping_bag", "ACCOUNT_CIRCLE" — on every device behind the edge.
+         Two small same-origin files are not worth that failure mode.
 
-    <!-- Async stylesheet activation (CSP-safe, external file) -->
-    <script src="/async-css.js" defer></script>
+         postbuild.js appends a content hash (?v=…) to both hrefs and hashes
+         them, so a cached copy can never outlive the deploy that changed it. -->
+    <link rel="stylesheet" href="/fonts/text.css" />
+    <link rel="stylesheet" href="/fonts/icons.css" />
 
     <!-- Polyfill for older browsers (.at) — external file required by CSP -->
     <script src="/polyfills.js" defer></script>

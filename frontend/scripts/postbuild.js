@@ -257,34 +257,55 @@ async function addSriToHtml(html) {
   return { html: out, hashed, skipped };
 }
 
-if (fs.existsSync(distIndexPath)) {
-  const indexHtml = fs.readFileSync(distIndexPath, 'utf8');
+// Version every URL-stable file the document references before hashing it.
+//
+// Vite's /assets/* names carry the content hash, but the helpers copied from
+// public/ keep a stable path. With a 30-day TTL on .js/.css, Cloudflare keeps
+// replaying the copy it cached on the day of the deploy; the SRI hash in the
+// new index.html no longer matches it and the browser blocks the file. That is
+// how every icon on the site turned back into the word "menu": async-css.js
+// was blocked at the edge, so the font stylesheets preloaded behind it were
+// never activated.
+//
+// ?v=<sha256 of the file> gives each version its own cache key, so the edge can
+// only ever serve bytes that match the hash taken from the same build.
+const STABLE_ASSETS = [
+  '/critical.css',
+  '/async-css.js',
+  '/polyfills.js',
+  '/fonts/text.css',
+  '/fonts/icons.css',
+  '/manifest.webmanifest',
+];
 
-  // Version the stable /critical.css path before hashing it, so a cached
-  // copy can never survive the deploy that changed the file.
-  let versionedHtml = indexHtml;
-  if (versionedHtml.includes('href="/critical.css"')) {
-    const cssPath = path.join(distDir, 'critical.css');
-    if (fs.existsSync(cssPath)) {
-      const contentHash = crypto.createHash('sha256')
-        .update(fs.readFileSync(cssPath))
-        .digest('hex')
-        .slice(0, 8);
-      versionedHtml = versionedHtml.replace(
-        'href="/critical.css"',
-        `href="/critical.css?v=${contentHash}"`
-      );
+function versionStableAssets(html) {
+  let out = html;
+  for (const assetPath of STABLE_ASSETS) {
+    const quoted = [`"${assetPath}"`, `'${assetPath}'`];
+    if (!quoted.some((q) => out.includes(q))) continue;
+    const filePath = path.join(distDir, `.${assetPath}`);
+    if (!fs.existsSync(filePath)) continue;
+    const hash = crypto.createHash('sha256')
+      .update(fs.readFileSync(filePath))
+      .digest('hex')
+      .slice(0, 8);
+    for (const q of quoted) {
+      out = out.split(q).join(q[0] + assetPath + `?v=${hash}` + q[0]);
     }
   }
+  return out;
+}
 
-  const result = await addSriToHtml(versionedHtml);
+if (fs.existsSync(distIndexPath)) {
+  const indexHtml = fs.readFileSync(distIndexPath, 'utf8');
+  const result = await addSriToHtml(versionStableAssets(indexHtml));
   fs.writeFileSync(distIndexPath, result.html);
   console.log(`✅ Added Sub-Resource Integrity to ${result.hashed} tag(s) in dist/index.html (${result.skipped} skipped).`);
 }
 
 if (fs.existsSync(distTmaPath)) {
   const tmaHtml = fs.readFileSync(distTmaPath, 'utf8');
-  const result = await addSriToHtml(tmaHtml);
+  const result = await addSriToHtml(versionStableAssets(tmaHtml));
   fs.writeFileSync(distTmaPath, result.html);
   console.log(`✅ Added Sub-Resource Integrity to ${result.hashed} tag(s) in dist/tma.html (${result.skipped} skipped).`);
 }
