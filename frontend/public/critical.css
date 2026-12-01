@@ -10,8 +10,8 @@
  * this file to the <link> tag in dist/index.html, so a tampered copy of
  * this stylesheet is refused by the browser.
  *
- * The font files are self-hosted from fonts.gstatic.com, so the hero text
- * renders immediately with no invisible-text period.
+ * The font files are self-hosted from /fonts, so the hero text renders
+ * immediately with no invisible-text period and no request to a third party.
  */
 
 @font-face {
@@ -19,7 +19,7 @@
   font-style: normal;
   font-weight: 700 800;
   font-display: swap;
-  src: url('https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJtEtqUYLknw.woff2') format('woff2');
+  src: url('/fonts/QGYvz_MVcBeNP4NJtEtq.woff2') format('woff2');
   ascent-override: 0.716;
   descent-override: 0.207;
   line-gap-override: 0.0;
@@ -31,7 +31,7 @@
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('https://fonts.gstatic.com/s/dmsans/v17/rP2Yp2ywxg089UriI5-g4vlH9VoD8Cmcqbu0-K6z9mXg.woff2') format('woff2');
+  src: url('/fonts/rP2Yp2ywxg089UriI5-g4vlH9VoD8Cmcqbu0-K4.woff2') format('woff2');
   ascent-override: 0.716;
   descent-override: 0.207;
   line-gap-override: 0.0;
@@ -43,7 +43,7 @@
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('https://fonts.gstatic.com/s/dmmono/v16/aFTU7PB1QTsUX8KYthqQBK6PYK0.woff2') format('woff2');
+  src: url('/fonts/aFTU7PB1QTsUX8KYthqQBA.woff2') format('woff2');
   ascent-override: 0.716;
   descent-override: 0.207;
   line-gap-override: 0.0;
@@ -55,7 +55,7 @@
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('https://fonts.gstatic.com/s/materialsymbolsoutlined/v382/kJF1BvYX7BgnkSrUwT8OhrdQw4oELdPIeeII9v6oDMzByHX9rA6RzaxHMPdY43zj-jCxv3fzvRNU22ZXGJpEpjC_1v-p_4MrImHCIJIZrDCvHOejbdhzrA.woff2') format('woff2');
+  src: url('/fonts/kJF1BvYX7BgnkSrUwT8OhrdQw4oELdPIeeII9v6oDMzByHX9rA6RzaxHMPdY43zj-jCxv3fzvRNU22ZXGJpEpjC_1v-p_4MrImHCIJIZrDCvHOej.woff2') format('woff2');
   ascent-override: 0.716;
   descent-override: 0.207;
   line-gap-override: 0.0;

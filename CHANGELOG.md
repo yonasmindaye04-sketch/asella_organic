@@ -1,5 +1,41 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-11-30c] — The Icons Stop Being Words: Every Font Moves Off Google
+
+### The problem
+
+**Icons rendered as their names.** Buttons on phones — and on PCs that had never opened the site —
+showed the words `menu`, `storefront`, `shopping_bag`, `expand_more` sitting on top of the label
+they were supposed to sit beside. The markup is correct: Material Symbols is a ligature font, so
+`<span class="material-symbols-outlined">shopping_bag</span>` draws a glyph only if the font file
+arrives. Every font file came from `fonts.gstatic.com`, and the stylesheet that declared them came
+from `fonts.googleapis.com`; when either request fails — blocked host, throttled link, offline
+cache miss — the browser paints the ligature name as ordinary text in the button.
+
+**Nothing about it was a cache.** That is why clearing the phone's storage never helped and why a
+PC that had never visited the site failed the same way: there was no stale copy to clear, only a
+font that never loaded.
+
+### The change
+
+- The nine `.woff2` files for Outfit, DM Sans, DM Mono and Material Symbols (weight/subset
+  variants included) plus their two stylesheets live in `frontend/public/fonts/` and ship with
+  the site at `/fonts/`. Nothing on the page references a Google font host any more.
+- `index.html`, `tma.html`, `maintenance.html` and `critical.css` point at `/fonts/…`. The
+  preload/async-stylesheet pattern is unchanged, so the fonts still do not block first paint.
+- `csp-config.js` tightens to `style-src 'self'` and `font-src 'self' data:`; the generated
+  `.htaccess` carries that policy and adds `AddType font/woff2 .woff2` so a server whose
+  `mime.types` predates woff2 does not serve the font as `application/octet-stream` (Firefox
+  refuses it when it does).
+
+### Notes for operators
+
+The frontend zip now contains `fonts/`; unzip it at `~/public_html`. `htaccess.generated` must be
+installed as well — it is the file that drops the Google origins from the CSP and sets the MIME
+type. Verify in a private window: DevTools → Network filtered to `Font` shows only
+`www.asellaorganic.com/fonts/…`, and `document.fonts.check('24px "Material Symbols Outlined"')`
+returns `true`.
+
 ## [2026-11-30b] — Every Addis Delivery Reaches the Group, and Linked Drivers Stop Being Asked to Link
 
 ### The problem

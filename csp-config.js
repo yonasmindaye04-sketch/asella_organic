@@ -39,15 +39,12 @@ module.exports = {
   scriptSrc: ["'self'", "https://telegram.org", "https://static.cloudflareinsights.com"],
 
   // Critical CSS lives at /critical.css (external, same origin) and
-  // postbuild.js adds its Sub-Resource Integrity hash to the tag. The
-  // Google Fonts and cdnjs stylesheets are pinned by origin; the Google
-  // Fonts responses are not byte-stable, so they carry no SRI — see the
-  // exception note in ZAP_MITIGATION_PLAN.md §4.
-  styleSrc: [
-    "'self'",
-    "https://fonts.googleapis.com",
-    "https://cdnjs.cloudflare.com",
-  ],
+  // postbuild.js adds its Sub-Resource Integrity hash to the tag.
+  //
+  // Fonts are self-hosted from /fonts, so no third-party stylesheet needs
+  // to be allowed any more: the Google Fonts and cdnjs origins went away
+  // with the fonts themselves.
+  styleSrc: ["'self'"],
 
   // Only element style attributes (`style="…"`). This does NOT allow a
   // <style> block, an inline stylesheet, or an inline event handler.
@@ -85,7 +82,11 @@ module.exports = {
     "https://lh3.googleusercontent.com",
   ],
 
-  fontSrc: ["'self'", "data:", "https://fonts.gstatic.com", "https://cdnjs.cloudflare.com"],
+  // Self-hosted only. The icon font used to live on fonts.gstatic.com:
+  // on networks that block that host the Material Symbols @font-face never
+  // loaded, and every <span class="material-symbols-outlined">menu</span>
+  // rendered the ligature name as text instead of the glyph.
+  fontSrc: ["'self'", "data:"],
 
   // YouTube product videos are embedded in the storefront and dashboard.
   // Google Maps is used by the storefront "View on Map" location card

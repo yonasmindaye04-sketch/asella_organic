@@ -142,37 +142,19 @@
     }
     </script>
 
-    <!-- Google Fonts — preconnect so font downloads start early -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-
-    <!-- Critical Outfit font preload — hero text (weight 700) uses this file -->
-    <link rel="preload" as="font" href="https://fonts.gstatic.com/s/outfit/v15/QGYvz_MVcBeNP4NJtEtqUYLknw.woff2" type="font/woff2" crossorigin>
+    <!-- Fonts are self-hosted from /fonts (public/fonts). Nothing in this
+         page depends on fonts.gstatic.com: on networks that block or throttle
+         Google's font host the icon font never arrived and Material Symbols
+         fell back to rendering its ligature names as words ("menu",
+         "shopping_bag"), which then overlapped the button labels. -->
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/QGYvz_MVcBeNP4NJtEtq.woff2" crossorigin>
 
     <!-- Non-render-blocking font stylesheets via preload + async activation script -->
-    <link
-      rel="preload"
-      as="style"
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=DM+Mono:wght@400;500&family=Outfit:wght@700;800;900&display=swap"
-      crossorigin
-    />
-    <link
-      rel="preload"
-      as="style"
-      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined&display=swap"
-      crossorigin
-    />
+    <link rel="preload" as="style" href="/fonts/text.css" />
+    <link rel="preload" as="style" href="/fonts/icons.css" />
     <noscript>
-      <link
-        rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=DM+Mono:wght@400;500&family=Outfit:wght@700;800;900&display=swap"
-        crossorigin
-      />
-      <link
-        rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined&display=swap"
-        crossorigin
-      />
+      <link rel="stylesheet" href="/fonts/text.css" />
+      <link rel="stylesheet" href="/fonts/icons.css" />
     </noscript>
 
     <!-- Async stylesheet activation (CSP-safe, external file) -->
