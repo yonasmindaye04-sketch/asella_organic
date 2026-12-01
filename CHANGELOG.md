@@ -42,7 +42,10 @@ killing the request instead of falling through to the network.
 ### Verification
 
 `curl` the site: `polyfills.js?v=…` and `fonts/icons.css?v=…` are in the HTML, each hash matches
-its file, `polyfills.js` reports `no-cache, must-revalidate`. In a private window the header icons
+its file, `polyfills.js` reports `no-cache, must-revalidate` **at the origin**. Through
+Cloudflare the browser sees `max-age=14400, must-revalidate`, because the zone's Browser Cache TTL
+(4 hours) raises any shorter origin TTL; that is harmless now that every reference carries a
+per-build `?v=`, and "Respect Existing Headers" in the zone makes it literal. In a private window the header icons
 are glyphs, `document.fonts.check('24px "Material Symbols Outlined"')` is `true`, and the console
 has no SRI or service-worker errors.
 
