@@ -392,3 +392,64 @@ describe("OrderTracking — negotiated prices (admin only)", () => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ASE-2026-030 — backorder lines arrive as text from MariaDB
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("OrderTracking — backorder lines (ASE-2026-030)", () => {
+  const BACKORDER_ORDER = {
+    id: "ORD-009",
+    customer_name: "Shortfall",
+    phone: "+251955",
+    city: "Addis",
+    source: "website",
+    order_type: "Franchise",
+    status: "Pending",
+    total: 2400,
+    notes: "Franchise Type: Cosmetics Store",
+    created_at: new Date().toISOString(),
+    stock_status: "backordered",
+    // MariaDB stores JSON as LONGTEXT and the driver returns the raw text.
+    // This string is exactly what used to throw inside the drawer.
+    backorder_items: JSON.stringify([
+      { name: "Coffee", package_size: "500g", requested: 3, available: 0 },
+    ]),
+    items: [
+      {
+        id: "ITEM-009",
+        item_name: "Coffee",
+        package_size: "500g",
+        quantity: 3,
+        unit_price: 800,
+        original_price: 800,
+        override_reason: null,
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-009")) {
+        return Promise.resolve({ success: true, data: BACKORDER_ORDER });
+      }
+      return Promise.resolve({
+        success: true,
+        data: [BACKORDER_ORDER],
+        meta: { pages: 1, total: 1, page: 1, limit: 2000 },
+      });
+    });
+  });
+
+  it("renders the shortfall instead of white-screening the drawer", async () => {
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Shortfall", { selector: "strong" })).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Shortfall", { selector: "strong" }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Backorder - waiting for stock/i)).toBeInTheDocument()
+    );
+    expect(screen.getByText(/Coffee \(500g\): needed 3, available 0/)).toBeInTheDocument();
+  });
+});
+

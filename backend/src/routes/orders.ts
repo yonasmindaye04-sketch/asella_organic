@@ -871,6 +871,37 @@ function getOrderItemColumnsForViewer(role: string | undefined): string {
     ? `${columns}, original_price, override_reason, override_by, override_at`
     : columns;
 }
+/**
+ * ASE-2026-030: the tracking drawer maps over `orders.backorder_items`, but
+ * that column reaches the frontend as whatever the driver hands back. On MySQL
+ * with a native JSON column it is a parsed array; on MariaDB (JSON is an alias
+ * for LONGTEXT) it is the JSON *text*. `.map()` on a string threw
+ *   TypeError: (order.backorder_items ?? []).map is not a function
+ * and the error boundary replaced the page with "Something went wrong" for any
+ * order that had a shortfall. Normalise on the way out: the stored bytes keep
+ * their meaning, every reader gets the array the contract promises, and an
+ * order that was already saved as text starts working without a data fix.
+ */
+function parseBackorderItems(value: unknown): Array<Record<string, unknown>> | null {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normaliseOrderBackorder<T extends Record<string, any>>(row: T): T {
+  if (row && Object.prototype.hasOwnProperty.call(row, "backorder_items")) {
+    (row as any).backorder_items = parseBackorderItems(row.backorder_items);
+  }
+  return row;
+}
 
 router.get("/", authenticate,
   // Roles only. The list projects `o.*`, so without a role guard any
@@ -941,6 +972,9 @@ router.get("/", authenticate,
       [...values, limitNum, offset]
     ) as [any[], any];
 
+    // ASE-2026-030: hand the drawer an array even when the driver returned text.
+    data.forEach(normaliseOrderBackorder);
+
     // Fetch items for the retrieved orders
     if (data.length > 0) {
       const orderIds = data.map(o => o.id);
@@ -1007,6 +1041,10 @@ router.get(
         res.status(404).json({ success: false, error: "Order not found" });
         return;
       }
+
+      // ASE-2026-030: same normalisation as the list, so the drawer cannot
+      // crash on an order that carries a shortfall.
+      normaliseOrderBackorder(order);
 
       // call_center agents can read all orders to assist customer inquiries
 

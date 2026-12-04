@@ -77,6 +77,33 @@ interface Order {
 
 const ORDER_STATUSES = ['Pending', 'Confirmed', 'Packed', 'In Transit', 'Delivered', 'Cancelled', 'Issue'];
 
+/**
+ * ASE-2026-030: `backorder_items` is a JSON column. On MySQL 8 the driver
+ * returns an array; on MariaDB (JSON is an alias for LONGTEXT) it returns the
+ * JSON text, and `.map()` on that string threw
+ *   TypeError: (order.backorder_items ?? []).map is not a function
+ * replacing the whole page with the error boundary. The API normalises it now;
+ * this parses the string too so a cached or older response cannot white-screen
+ * the drawer either.
+ */
+function readBackorderItems(value: unknown): Array<{
+  name: string;
+  package_size: string;
+  requested: number;
+  available: number;
+}> {
+  if (Array.isArray(value)) return value as Array<{ name: string; package_size: string; requested: number; available: number }>;
+  if (typeof value === 'string' && value.trim() !== '') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 // Rows per request when loading orders. 2000 is the server-side maximum for
 // GET /api/orders, so a single request covers the entire order book.
 const ORDER_PAGE_SIZE = 2000;
@@ -1052,7 +1079,7 @@ const OrderTracking: React.FC = () => {
                       <span className="material-symbols-outlined text-[14px]">inventory</span> Backorder - waiting for stock
                     </div>
                     <ul className="text-[12px] font-semibold list-inside list-disc">
-                      {(selectedOrder.backorder_items ?? []).map((item) => (
+                      {readBackorderItems(selectedOrder.backorder_items).map((item) => (
                         <li key={`${item.name}-${item.package_size}`}>
                           {item.name} ({item.package_size}): needed {item.requested}, available {item.available}
                         </li>

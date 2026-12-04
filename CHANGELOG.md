@@ -1,5 +1,44 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-04] — A Backorder No Longer White-Screens Order Tracking
+
+### The problem
+
+Clicking the eye icon on an order the shelf could not fully cover replaced the
+tracking drawer — and the page with it — with "Something went wrong". The
+console named the line:
+
+    TypeError: (order.backorder_items ?? []).map is not a function
+
+`orders.backorder_items` is a JSON column (migration 071). On MySQL 8 the driver
+returns it as a parsed array. On MariaDB — which production runs — `JSON` is an
+alias for `LONGTEXT`, so the driver returns the JSON *text*. The drawer called
+`.map()` on whatever arrived, and a string cannot be mapped; the page's error
+boundary then rendered the crash screen instead of the order.
+
+Every order with a shortfall crashed on open. The accepted order, its negotiated
+price and its audit row were all intact — only the screen that reports the
+shortfall could not be read.
+
+### The change
+
+- **The API normalises the column.** `GET /api/orders` and `GET /api/orders/:id`
+  return `backorder_items` as an array or `null`, parsed defensively. Orders
+  already stored as text start working without a data fix, and no migration is
+  needed.
+- **The drawer parses it too.** `readBackorderItems` accepts an array or a JSON
+  string and never throws, so a cached response or an older API cannot take the
+  page down either.
+- **The stored bytes are untouched.** The column keeps its meaning on both
+  databases; the contract is enforced at the API boundary.
+
+### Verification
+
+- New integration suite `order-backorder-items.test.ts` — 3 tests: the detail
+  endpoint, the list endpoint, and the shortfall contents.
+- Related suites (inventory flow, stock reservation, price override) — 27/27.
+- Backend unit 34 suites / 543 tests, frontend 14 files / 115 tests.
+- `tsc --noEmit` and `eslint` clean on both workspaces.
 ## [2026-12-04] — An Admin Can Set the Price of a Bulk Order Line (Per Line, With a Reason)
 
 ### The problem
