@@ -2618,6 +2618,16 @@ export async function executeMockQuery(
       const items = store.order_items.filter((i) => ids.includes(i.order_id));
       return [items, []];
     }
+    // ASE-2026-029: the negotiated-price endpoint locks the named lines
+    // of one order, so the mock has to narrow by both.
+    if (sqlLower.includes("id in (?)")) {
+      const orderId = params[0];
+      const itemIds: string[] = Array.isArray(params[1]) ? params[1] : [params[1]];
+      const items = store.order_items.filter(
+        (i) => i.order_id === orderId && itemIds.includes(i.id)
+      );
+      return [items, []];
+    }
     if (sqlLower.includes("where order_id = ?")) {
       const id = params[0];
       const items = store.order_items.filter((i) => i.order_id === id);
@@ -2676,11 +2686,31 @@ export async function executeMockQuery(
       package_size: params[3],
       quantity: Number(params[4] || 1),
       unit_price: Number(params[5] || 0),
-      unit_cost: Number(params[6] || 0),
-      product_id: params[7] || null,
+      original_price: Number(params[6] ?? params[5] ?? 0),
+      unit_cost: Number(params[7] ?? params[6] ?? 0),
+      product_id: params[8] ?? params[7] ?? null,
+      override_reason: params[9] ?? null,
+      override_by: params[10] ?? null,
+      override_at: params[11] ?? null,
     };
     store.order_items.push(newItem);
     return [{ affectedRows: 1, insertId: newItem.id }, []];
+  }
+
+  // ASE-2026-029: an administrator's negotiated line price.
+  if (sqlLower.includes("update order_items")) {
+    const itemId = params[4];
+    const orderId = params[5];
+    const item = store.order_items.find(
+      (i) => i.id === itemId && i.order_id === orderId
+    );
+    if (item) {
+      item.unit_price = Number(params[0]);
+      item.override_reason = params[1] ?? null;
+      item.override_by = params[2] ?? null;
+      item.override_at = params[3] ?? null;
+    }
+    return [{ affectedRows: item ? 1 : 0 }, []];
   }
 
   if (sqlLower.includes("update orders")) {
@@ -2692,6 +2722,10 @@ export async function executeMockQuery(
       }
       if (sqlLower.includes("payment_status = ?")) {
         ord.payment_status = params[0];
+      }
+      // ASE-2026-029: the order total follows a negotiated line price.
+      if (sqlLower.includes("set total = ?")) {
+        ord.total = Number(params[0] || 0);
       }
       ord.updated_at = daysAgo(0);
     }

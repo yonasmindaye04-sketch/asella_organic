@@ -28,6 +28,10 @@ const BulkOrdersPage: React.FC = () => {
   const [countryCode, setCountryCode] = useState('+251');
   const [items, setItems] = useState([{ name: '', packageSize: '', qty: 1, unitPrice: 0, deliveryDate: '' }]);
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
+  // ASE-2026-029: an administrator may agree a lower price for a line
+  // while the order is being placed. The reason is mandatory and ends up
+  // in the audit log, so it is asked for once for the whole order.
+  const [priceReason, setPriceReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState<{type: 'success' | 'error', text: string} | null>(null);
 
@@ -47,6 +51,14 @@ const BulkOrdersPage: React.FC = () => {
       newItems.splice(index, 1);
       setItems(newItems);
     }
+  };
+
+  /** The catalogue price of the variant this line refers to. */
+  const cataloguePriceFor = (item: { name: string; packageSize: string }): number => {
+    const match = products.find(
+      p => p.name === item.name && p.package_size === item.packageSize
+    );
+    return Number(match?.price ?? 0);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -112,6 +124,47 @@ const BulkOrdersPage: React.FC = () => {
         };
       });
 
+      // ASE-2026-029: the administrator's price for a line. Only an
+      // administrator may send this, and only a price at or below the
+      // catalogue price is accepted. The catalogue price stays on the
+      // order as the original price, so the discount is visible.
+      const negotiatedItems = isAdmin
+        ? validItems
+            .filter(item => item.unitPrice > 0)
+            .map(item => {
+              const match = products.find(
+                p => p.name === item.name && p.package_size === item.packageSize
+              );
+              return {
+                product_id: match?.id,
+                name: item.name,
+                package_size: item.packageSize,
+                price: item.unitPrice,
+                catalogue_price: Number(match?.price ?? 0),
+              };
+            })
+        : [];
+
+      if (negotiatedItems.length > 0) {
+        const tooHigh = negotiatedItems.find(item => item.price > item.catalogue_price);
+        if (tooHigh) {
+          setMessage({
+            type: 'error',
+            text: `${tooHigh.name} (${tooHigh.package_size}) cannot be priced above the catalogue price of ${tooHigh.catalogue_price}.`
+          });
+          setSubmitting(false);
+          return;
+        }
+        if (priceReason.trim().length < 3) {
+          setMessage({
+            type: 'error',
+            text: 'A reason is required for negotiated prices.'
+          });
+          setSubmitting(false);
+          return;
+        }
+      }
+
       const fullPhoneNumber = `${countryCode} ${formData.phone.trim()}`;
 
       const CHANNEL_TO_SOURCE: Record<string, string> = {
@@ -128,7 +181,18 @@ const BulkOrdersPage: React.FC = () => {
         location: formData.location,
         order_type: formData.orderType,
         notes: finalNotes,
-        items: orderItems
+        items: orderItems,
+        ...(negotiatedItems.length > 0
+          ? {
+              negotiated_prices: negotiatedItems.map(item => ({
+                product_id: item.product_id,
+                name: item.name,
+                package_size: item.package_size,
+                price: item.price,
+                reason: priceReason.trim(),
+              })),
+            }
+          : {})
       };
 
       const res = await api.post<any>('/api/orders', orderData);
@@ -138,6 +202,7 @@ const BulkOrdersPage: React.FC = () => {
         setFormData({ name: '', phone: '', city: 'Addis Ababa', location: '', channel: 'Walk-in', orderType: 'pickup', notes: '', franchiseType: 'Cosmetics Store' });
         setItems([{ name: '', packageSize: '', qty: 1, unitPrice: 0, deliveryDate: '' }]);
         setReceiptFile(null);
+        setPriceReason('');
       } else {
         setMessage({ type: 'error', text: res.error || 'Failed to submit order' });
       }
@@ -182,7 +247,7 @@ const BulkOrdersPage: React.FC = () => {
               
               <div className="col-span-1 md:col-span-1">
                 <label className="block text-[10px] font-mono font-bold text-obsidian dark:text-white uppercase tracking-widest mb-1.5 ml-1">Company / Entity Name *</label>
-                <input required type="text" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm" placeholder="Franchise business name" />
+                <input required type="text" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm" placeholder="Franchise business name" aria-label="Company / Entity Name" />
               </div>
 
               <div className="col-span-1 md:col-span-1">
@@ -209,7 +274,7 @@ const BulkOrdersPage: React.FC = () => {
                       </option>
                     ))}
                   </select>
-                  <input required type="tel" value={formData.phone} onChange={e => setFormData({...formData, phone: e.target.value})} className="w-full px-4 py-3 rounded-r-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm font-mono" placeholder="911 234 567" />
+                  <input required type="tel" value={formData.phone} onChange={e => setFormData({...formData, phone: e.target.value})} className="w-full px-4 py-3 rounded-r-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm font-mono" placeholder="911 234 567" aria-label="Phone Number" />
                 </div>
               </div>
 
@@ -224,7 +289,7 @@ const BulkOrdersPage: React.FC = () => {
 
               <div className="col-span-1 md:col-span-1">
                 <label className="block text-[10px] font-mono font-bold text-obsidian dark:text-white uppercase tracking-widest mb-1.5 ml-1">Specific Location *</label>
-                <input required type="text" value={formData.location} onChange={e => setFormData({...formData, location: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm" placeholder="e.g. Bole, Lideta..." />
+                <input required type="text" value={formData.location} onChange={e => setFormData({...formData, location: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm" placeholder="e.g. Bole, Lideta..." aria-label="Specific Location" />
               </div>
 
               <div className="col-span-1 md:col-span-1">
@@ -265,9 +330,12 @@ const BulkOrdersPage: React.FC = () => {
                         
                         <div>
                           <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">Item *</label>
-                          <select required value={item.name} onChange={e => {
+                          <select required aria-label="Item" value={item.name} onChange={e => {
                             updateItem(index, 'name', e.target.value);
                             updateItem(index, 'packageSize', '');
+                            // The price follows the variant, so the previous
+                            // variant's price must not linger on the line.
+                            updateItem(index, 'unitPrice', 0);
                           }} className="w-full px-3 py-2 rounded-lg bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:border-highland-gold text-sm outline-none">
                             <option value="">Select item...</option>
                             {Array.from(new Set(products.map(p => p.name))).map(name => (
@@ -278,13 +346,13 @@ const BulkOrdersPage: React.FC = () => {
 
                         <div>
                           <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">Package Size *</label>
-                          <select required value={item.packageSize} onChange={e => {
+                          <select required aria-label="Package Size" value={item.packageSize} onChange={e => {
                             const size = e.target.value;
-                            const variant = products.find(p => p.name === item.name && p.package_size === size);
                             updateItem(index, 'packageSize', size);
-                            if (variant) {
-                              updateItem(index, 'unitPrice', Number(variant.price));
-                            }
+                            // The catalogue price is shown as a hint, not
+                            // copied into the field. An empty negotiated
+                            // price means "charge the catalogue price".
+                            updateItem(index, 'unitPrice', 0);
                           }} className="w-full px-3 py-2 rounded-lg bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:border-highland-gold text-sm outline-none">
                             <option value="">Select...</option>
                             {availableSizes.length > 0 ? (
@@ -299,7 +367,7 @@ const BulkOrdersPage: React.FC = () => {
 
                         <div>
                           <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">Qty *</label>
-                          <input required type="number" min="1" value={item.qty} onChange={e => {
+                          <input required type="number" min="1" aria-label="Quantity" value={item.qty} onChange={e => {
                             const v = parseInt(e.target.value);
                             updateItem(index, 'qty', isNaN(v) ? 1 : v);
                           }} className="w-full px-3 py-2 rounded-lg bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:border-highland-gold text-sm outline-none font-mono" />
@@ -307,8 +375,11 @@ const BulkOrdersPage: React.FC = () => {
 
                         {isAdmin && (
                         <div>
-                          <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">Price (ETB)</label>
-                          <input type="number" min="0" step="0.01" value={item.unitPrice || ''} onChange={e => updateItem(index, 'unitPrice', parseFloat(e.target.value) || 0)} placeholder="Auto" className="w-full px-3 py-2 rounded-lg bg-amber-50 dark:bg-obsidian border border-amber-300 dark:border-border focus:border-highland-gold text-sm outline-none font-mono" />
+                          <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">Negotiated Price (ETB)</label>
+                          <input type="number" min="0" step="0.01" aria-label="Negotiated Price (ETB)" value={item.unitPrice || ''} onChange={e => updateItem(index, 'unitPrice', parseFloat(e.target.value) || 0)} placeholder="Catalogue price" className="w-full px-3 py-2 rounded-lg bg-amber-50 dark:bg-obsidian border border-amber-300 dark:border-border focus:border-highland-gold text-sm outline-none font-mono" />
+                          <p className="mt-1 text-[10px] font-mono text-obsidian/50 dark:text-white/50">
+                            Catalogue: {cataloguePriceFor(item) || '—'}
+                          </p>
                         </div>
                         )}
 
@@ -336,6 +407,25 @@ const BulkOrdersPage: React.FC = () => {
               <button type="button" onClick={addItemRow} className="w-full py-3 border-2 border-dashed border-highland-gold text-highland-gold rounded-2xl font-bold text-xs uppercase tracking-widest hover:bg-parchment-mid dark:hover:bg-[#1A301D] hover:border-highland-gold-light transition-all flex items-center justify-center gap-2">
                 <span className="text-lg leading-none font-sans">+</span> Add Another Item
               </button>
+
+              {isAdmin && (
+                <div className="mt-4 bg-amber-50 dark:bg-obsidian border border-amber-300 dark:border-border rounded-2xl p-4 md:p-5">
+                  <label className="block text-[10px] font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1.5">
+                    Negotiated Price Reason *
+                  </label>
+                  <input
+                    aria-label="Negotiated Price Reason"
+                    value={priceReason}
+                    onChange={e => setPriceReason(e.target.value)}
+                    placeholder="e.g. Annual franchise partner volume agreement"
+                    className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-amber-300 dark:border-border focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm"
+                  />
+                  <p className="mt-2 text-[11px] font-mono text-obsidian/60 dark:text-white/60 leading-relaxed">
+                    Required when a negotiated price is set. It is written to the audit log with your name.
+                    A negotiated price can only be lower than the catalogue price.
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Notes & Attachments */}

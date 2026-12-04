@@ -25,11 +25,14 @@ const MOCK_ORDERS = [
   { id: "ORD-004", customer_name: "Franchise", phone: "+251944", city: "Addis", source: "website",   order_type: "Franchise", status: "Pending",   total: "5000.00", created_at: new Date().toISOString() },
 ];
 
-function renderOrderTracking() {
+function renderOrderTracking(role?: string) {
   return renderWithProviders(
     <MemoryRouter>
       <OrderTracking />
-    </MemoryRouter>
+    </MemoryRouter>,
+    role
+      ? { preloadedState: { auth: { user: { role }, isAuthenticated: true } } as never }
+      : undefined
   );
 }
 
@@ -230,6 +233,162 @@ describe("OrderTracking — order loading", () => {
     await waitFor(() => {
       expect(screen.getByText(/could not be loaded/i)).toBeInTheDocument();
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ASE-2026-029 — administrator-only negotiated prices
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("OrderTracking — negotiated prices (admin only)", () => {
+  const FRANCHISE_ORDER = {
+    id: "ORD-004",
+    customer_name: "Franchise",
+    phone: "+251944",
+    city: "Addis",
+    source: "website",
+    order_type: "Franchise",
+    status: "Pending",
+    total: 800,
+    notes: "Franchise Type: Cosmetics Store",
+    created_at: new Date().toISOString(),
+    items: [
+      {
+        id: "ITEM-001",
+        item_name: "Moringa Powder",
+        package_size: "500g",
+        quantity: 1,
+        unit_price: 800,
+        original_price: 800,
+        override_reason: null,
+      },
+    ],
+  };
+
+  const RETAIL_ORDER = {
+    ...FRANCHISE_ORDER,
+    id: "ORD-001",
+    customer_name: "Abebe G",
+    source: "website",
+    order_type: "Online",
+    notes: "ordinary retail order",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-004")) {
+        return Promise.resolve({ success: true, data: FRANCHISE_ORDER });
+      }
+      if (url.includes("/api/orders/ORD-001")) {
+        return Promise.resolve({ success: true, data: RETAIL_ORDER });
+      }
+      return Promise.resolve({
+        success: true,
+        data: MOCK_ORDERS,
+        meta: { pages: 1, total: MOCK_ORDERS.length, page: 1, limit: 2000 },
+      });
+    });
+    mockApi.patch.mockResolvedValue({
+      success: true,
+      data: { id: "ORD-004", total: 700, changes: [] },
+    });
+  });
+
+  async function openFranchiseDrawer() {
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Franchise", { selector: "strong" })).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Franchise", { selector: "strong" }));
+    await waitFor(() => expect(screen.getByText("Negotiated Prices (Admin Only)")).toBeInTheDocument());
+  }
+
+  it("shows the negotiated price panel to an admin on a franchise order", async () => {
+    await openFranchiseDrawer();
+
+    const priceInput = screen.getByLabelText("Negotiated price for Moringa Powder");
+    expect(priceInput).toBeInTheDocument();
+    expect(screen.getByLabelText("Negotiated price reason for Moringa Powder")).toBeInTheDocument();
+  });
+
+  it("sends the new price, the reason and the line id to the admin endpoint", async () => {
+    await openFranchiseDrawer();
+
+    fireEvent.change(screen.getByLabelText("Negotiated price for Moringa Powder"), {
+      target: { value: "700" },
+    });
+    fireEvent.change(screen.getByLabelText("Negotiated price reason for Moringa Powder"), {
+      target: { value: "Volume discount" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save negotiated prices/i }));
+
+    await waitFor(() => {
+      const call = mockApi.patch.mock.calls.find(
+        (c: unknown[]) => c[0] === "/api/orders/ORD-004/items/prices"
+      );
+      expect(call).toBeDefined();
+      expect(call?.[1]).toEqual({
+        items: [
+          { item_id: "ITEM-001", price: 700, reason: "Volume discount" },
+        ],
+      });
+    });
+  });
+
+  it("refuses to save a negotiated price without a reason", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await openFranchiseDrawer();
+
+    fireEvent.change(screen.getByLabelText("Negotiated price for Moringa Powder"), {
+      target: { value: "700" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save negotiated prices/i }));
+
+    expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/reason is required/i));
+    expect(
+      mockApi.patch.mock.calls.some((c: unknown[]) => c[0] === "/api/orders/ORD-004/items/prices")
+    ).toBe(false);
+    alertSpy.mockRestore();
+  });
+
+  it("refuses to save a negotiated price above the catalogue price", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await openFranchiseDrawer();
+
+    fireEvent.change(screen.getByLabelText("Negotiated price for Moringa Powder"), {
+      target: { value: "900" },
+    });
+    fireEvent.change(screen.getByLabelText("Negotiated price reason for Moringa Powder"), {
+      target: { value: "Too high" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save negotiated prices/i }));
+
+    expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/cannot exceed the catalogue price/i));
+    expect(
+      mockApi.patch.mock.calls.some((c: unknown[]) => c[0] === "/api/orders/ORD-004/items/prices")
+    ).toBe(false);
+    alertSpy.mockRestore();
+  });
+
+  it("does not show the negotiated price panel to a manager", async () => {
+    renderOrderTracking("manager");
+    await waitFor(() => expect(screen.getByText("Franchise", { selector: "strong" })).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Franchise", { selector: "strong" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Moringa Powder")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Negotiated Prices (Admin Only)")).not.toBeInTheDocument();
+  });
+
+  it("does not show the negotiated price panel on a retail order", async () => {
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Abebe G")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Abebe G"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Moringa Powder")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Negotiated Prices (Admin Only)")).not.toBeInTheDocument();
   });
 });
 

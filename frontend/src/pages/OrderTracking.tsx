@@ -13,7 +13,13 @@ interface OrderItem {
   item_name: string;
   package_size: string;
   quantity: number;
+  /** The effective charged unit price. */
   unit_price: number;
+  /** Catalogue price captured when the order was placed (admin view). */
+  original_price?: number | null;
+  override_reason?: string | null;
+  override_by?: string | null;
+  override_at?: string | null;
   delivery_date?: string;
 }
 
@@ -36,6 +42,7 @@ interface Order {
   city: string;
   location: string;
   order_type?: string;
+  franchise_type?: string | null;
   status: string;
   source: string;
   total_amount?: number;
@@ -118,7 +125,10 @@ const SOURCE_BADGES: Record<string, string> = {
 
 const normalizeStatus = (status?: string) => LEGACY_STATUS_MAP[status || ''] || status || 'Pending';
 const isFranchiseOrder = (order: Order) =>
-  order.source === 'Franchise_DB' || (order.order_type || '').toLowerCase() === 'franchise' || (order.notes || '').includes('Franchise Type:');
+  order.source === 'Franchise_DB' ||
+  (order.order_type || '').toLowerCase() === 'franchise' ||
+  Boolean((order.franchise_type || '').trim()) ||
+  (order.notes || '').includes('Franchise Type:');
 const getSourceKey = (order: Order) => isFranchiseOrder(order) ? '_franchise' : (order.source || 'other');
 const getSourceLabel = (order: Order) => SOURCE_LABELS[getSourceKey(order)] || order.source || 'Other';
 const getSourceBadge = (order: Order) => SOURCE_BADGES[getSourceKey(order)] || SOURCE_BADGES.other;
@@ -215,6 +225,12 @@ const OrderTracking: React.FC = () => {
   const [editedItems, setEditedItems] = useState<Array<OrderItem & { id?: string }>>([]); 
   const [savingItems, setSavingItems] = useState(false);
   const [availableProducts, setAvailableProducts] = useState<Array<{ id: string; name: string; package_size: string; price: number }>>([])
+
+  // ASE-2026-029: administrator-only negotiated prices. The key is the
+  // exact order_items.id, so two identical products on one order cannot be
+  // confused with each other.
+  const [priceOverrides, setPriceOverrides] = useState<Record<string, { price: string; reason: string }>>({});
+  const [savingPrices, setSavingPrices] = useState(false);
   
   const [staffId, setStaffId] = useState(() => {
     try { 
@@ -498,6 +514,7 @@ const OrderTracking: React.FC = () => {
     setSelectedOrder(order);
     setUpdateStatus(normalizeStatus(order.status));
     setUpdateNote('');
+    setPriceOverrides({});
     
     setDrawerLoading(true);
     try {
@@ -641,11 +658,13 @@ const OrderTracking: React.FC = () => {
       const itemsToSave = editedItems
         .filter(item => item.item_name && item.item_name.trim() !== '')
         .map(item => ({
+          // The id lets the backend preserve an existing negotiated price
+          // when only the quantity or product is changed.
+          id: item.id,
           product_id: item.product_id ?? undefined,
           name: item.item_name,
           package_size: item.package_size,
-          quantity: Number(item.quantity) || 1,
-          unit_price: Number(item.unit_price) || 0
+          quantity: Number(item.quantity) || 1
         }));
 
       const res = await api.patch(`/api/orders/${selectedOrder.id}/items`, { items: itemsToSave });
@@ -665,6 +684,63 @@ const OrderTracking: React.FC = () => {
       alert((err.response?.data?.error || 'Failed to save items') + details);
     } finally {
       setSavingItems(false);
+    }
+  };
+
+  const saveNegotiatedPrices = async () => {
+    if (!selectedOrder) return;
+
+    const changes = (selectedOrder.items || [])
+      .filter(item => Boolean(item.id && priceOverrides[item.id]))
+      .map(item => {
+        const itemId = item.id as string;
+        const draft = priceOverrides[itemId];
+        return {
+          item_id: itemId,
+          price: Number(draft.price),
+          reason: draft.reason.trim(),
+        };
+      })
+      .filter(change => Number.isFinite(change.price) && change.price >= 0);
+
+    if (changes.length === 0) {
+      alert('Enter at least one valid negotiated price.');
+      return;
+    }
+
+    const missingReason = changes.find(change => change.reason.length < 3);
+    if (missingReason) {
+      alert('A reason is required for every negotiated price.');
+      return;
+    }
+
+    const exceeding = changes.find(change => {
+      const item = (selectedOrder.items || []).find(candidate => candidate.id === change.item_id);
+      const catalogue = Number(item?.original_price ?? item?.unit_price ?? 0);
+      return change.price > catalogue;
+    });
+    if (exceeding) {
+      alert('A negotiated price cannot exceed the catalogue price.');
+      return;
+    }
+
+    setSavingPrices(true);
+    try {
+      const res = await api.patch(`/api/orders/${selectedOrder.id}/items/prices`, { items: changes });
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to save negotiated prices');
+      }
+      setPriceOverrides({});
+      await fetchOrders();
+      const updatedOrder = (await api.get<Order>(`/api/orders/${selectedOrder.id}`)).data;
+      if (updatedOrder) {
+        setSelectedOrder(updatedOrder);
+      }
+    } catch (err: any) {
+      console.error(err);
+      alert(err.response?.data?.error || err.message || 'Failed to save negotiated prices');
+    } finally {
+      setSavingPrices(false);
     }
   };
 
@@ -1056,22 +1132,110 @@ const OrderTracking: React.FC = () => {
                             <th className="text-left py-1 px-1.5 bg-[#f1f8f1] text-[10px] font-extrabold uppercase tracking-wide text-[#607d66]">Item</th>
                             <th className="text-left py-1 px-1.5 bg-[#f1f8f1] text-[10px] font-extrabold uppercase tracking-wide text-[#607d66]">Qty</th>
                             <th className="text-left py-1 px-1.5 bg-[#f1f8f1] text-[10px] font-extrabold uppercase tracking-wide text-[#607d66]">Package</th>
+                            {!isDeliveryOrEmployee && (
+                              <th className="text-right py-1 px-1.5 bg-[#f1f8f1] text-[10px] font-extrabold uppercase tracking-wide text-[#607d66]">Price</th>
+                            )}
                           </tr>
                         </thead>
                         <tbody>
-                          {(selectedOrder.items || []).map((it, i) => (
-                            <tr key={i}>
-                              <td className="py-1.5 px-1.5 border-b border-[#ddeedd]">{it.item_name}</td>
-                              <td className="py-1.5 px-1.5 border-b border-[#ddeedd] font-bold text-center">{it.quantity}</td>
-                              <td className="py-1.5 px-1.5 border-b border-[#ddeedd]">{it.package_size}</td>
-                            </tr>
-                          ))}
+                          {(selectedOrder.items || []).map((it, i) => {
+                            const cataloguePrice = Number(it.original_price ?? it.unit_price ?? 0);
+                            const hasOverride = it.override_reason != null;
+                            return (
+                              <tr key={it.id || `${it.item_name}-${i}`}>
+                                <td className="py-1.5 px-1.5 border-b border-[#ddeedd]">{it.item_name}</td>
+                                <td className="py-1.5 px-1.5 border-b border-[#ddeedd] font-bold text-center">{it.quantity}</td>
+                                <td className="py-1.5 px-1.5 border-b border-[#ddeedd]">{it.package_size}</td>
+                                {!isDeliveryOrEmployee && (
+                                  <td className="py-1.5 px-1.5 border-b border-[#ddeedd] text-right font-mono">
+                                    <div className="font-bold">{Number(it.unit_price || 0).toLocaleString()} ETB</div>
+                                    {hasOverride && isAdmin && (
+                                      <div className="text-[9px] text-[#607d66]" title={it.override_reason || ''}>
+                                        Catalogue {cataloguePrice.toLocaleString()} · {it.override_reason}
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
 {!isDeliveryOrEmployee && (
                         <div className="flex justify-between p-2 bg-[#f1f8f1] rounded-lg font-extrabold text-[14px] mt-2">
                           <span>Total</span>
                           <span className="font-mono text-[#2e7d32]">{Number(selectedOrder.total || selectedOrder.total_amount).toLocaleString()} ETB</span>
+                        </div>
+                      )}
+
+                      {isAdmin && isFranchiseOrder(selectedOrder) && (
+                        <div className="mt-3 rounded-lg border border-[#ddeedd] bg-white p-3">
+                          <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#2e7d32] flex items-center gap-1.5 mb-1">
+                            <span className="material-symbols-outlined text-[14px]">sell</span>
+                            Negotiated Prices (Admin Only)
+                          </div>
+                          <p className="text-[10px] text-[#607d66] mb-2 leading-relaxed">
+                            Set a lower price for each product on this order. A reason is required and every change is recorded in the audit log.
+                          </p>
+                          <div className="space-y-2">
+                            {(selectedOrder.items || []).map((it) => {
+                              const itemId = it.id;
+                              if (!itemId) return null;
+                              const cataloguePrice = Number(it.original_price ?? it.unit_price ?? 0);
+                              const draft = priceOverrides[itemId];
+                              return (
+                                <div key={itemId} className="rounded-md border border-[#ddeedd] p-2">
+                                  <div className="flex justify-between gap-2 text-[11px] font-bold mb-1.5">
+                                    <span>{it.item_name} · {it.package_size}</span>
+                                    <span className="font-mono text-[#607d66]">Catalogue {cataloguePrice.toLocaleString()}</span>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      max={cataloguePrice}
+                                      step="0.01"
+                                      value={draft?.price ?? ''}
+                                      onChange={e => setPriceOverrides(current => ({
+                                        ...current,
+                                        [itemId]: {
+                                          price: e.target.value,
+                                          reason: current[itemId]?.reason ?? '',
+                                        },
+                                      }))}
+                                      placeholder={`${Number(it.unit_price || 0)} ETB`}
+                                      aria-label={`Negotiated price for ${it.item_name}`}
+                                      className="w-full px-2 py-1.5 border-[1.5px] border-[#ddeedd] rounded text-[11px] focus:border-[#2e7d32] focus:outline-none"
+                                    />
+                                    <input
+                                      type="text"
+                                      maxLength={255}
+                                      value={draft?.reason ?? ''}
+                                      onChange={e => setPriceOverrides(current => ({
+                                        ...current,
+                                        [itemId]: {
+                                          price: current[itemId]?.price ?? '',
+                                          reason: e.target.value,
+                                        },
+                                      }))}
+                                      placeholder="Reason (required)"
+                                      aria-label={`Negotiated price reason for ${it.item_name}`}
+                                      className="w-full px-2 py-1.5 border-[1.5px] border-[#ddeedd] rounded text-[11px] focus:border-[#2e7d32] focus:outline-none"
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={saveNegotiatedPrices}
+                            disabled={savingPrices || (selectedOrder.items || []).length === 0}
+                            className="mt-3 w-full p-2 rounded-lg bg-[#065f46] text-white text-[12px] font-extrabold hover:bg-[#044e3a] disabled:opacity-50 transition flex items-center justify-center gap-1.5"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">save</span>
+                            {savingPrices ? 'Saving Prices...' : 'Save Negotiated Prices'}
+                          </button>
                         </div>
                       )}
                     </>
@@ -1247,23 +1411,6 @@ const OrderTracking: React.FC = () => {
                             onChange={e => updateItemQty(idx, parseInt(e.target.value) || 1)}
                             className="w-16 px-1.5 py-1 border-[1px] border-[#ddeedd] rounded text-[11px] focus:outline-none focus:border-[#2e7d32]"
                           />
-
-                          {isAdmin && (
-                            <input 
-                              type="number" 
-                              min="0" 
-                              step="0.01"
-                              value={item.unit_price} 
-                              onChange={e => {
-                                const updated = [...editedItems];
-                                updated[idx] = { ...updated[idx], unit_price: parseFloat(e.target.value) || 0 };
-                                setEditedItems(updated);
-                              }}
-                              className="w-20 px-1.5 py-1 border-[1px] border-[#ddeedd] rounded text-[11px] focus:outline-none focus:border-[#2e7d32]"
-                              placeholder="Price"
-                              title="Unit Price"
-                            />
-                          )}
 
                           <button 
                             onClick={() => removeItem(idx)}

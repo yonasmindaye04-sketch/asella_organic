@@ -67,10 +67,10 @@ findings above were accepted:
 - The idempotency replay body is double-encoded, so order-id comparisons
   silently failed and two findings were reported against the wrong cause.
 
-**Status since that run (2026-11-28).** Twenty-six findings have been fixed
+**Status since that run (2026-11-28).** Twenty-seven findings have been fixed
 since the verification run above - ASE-2026-001, -002, -003, -006, -007, -008,
 -009, -010, -011, -012, -013, -014, -015, -016, -017, -018, -019, -020, -021,
--022, -023, -024, -026, -027 and -028. The pull request each fix landed in,
+-022, -023, -024, -026, -027, -028 and -029. The pull request each fix landed in,
 and the regression test that covers it, are listed in the "Fixed" table below.
 
 ASE-2026-004 and ASE-2026-005 stay open: both are operations tickets rather
@@ -126,6 +126,7 @@ credentials that are in the git history and then rewrite it).
 | ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | PR #15 - 2026-11-30 | PR #15 - `backend/tests/integration/token-audience.test.ts` (6 cases) |
 | ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | PR #15 - 2026-11-30 | PR #15 - `backend/tests/unit/spa-routes.test.ts` (6 cases), `backend/tests/integration/spa-fallback.test.ts` (4 cases) |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | PR #16 - 2026-11-30 | PR #16 - `backend/tests/integration/order-tracking-token.test.ts` (10 cases), `frontend/tests/utils/tracking.test.ts` (6 cases) |
+| ASE-2026-029 | Low | Bulk/franchise orders had no audited way to record a negotiated line price, so the only way to change one was to edit the catalogue or accept a client-supplied price | 2026-12-04 - `backend/db/sql/072_order_line_price_override.sql` | `backend/tests/integration/order-item-price-override.test.ts` (11 cases), `frontend/tests/components/OrderTracking.test.tsx` (7 cases), `frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases) |
 
 ---
 
@@ -833,6 +834,61 @@ fails when the two drift apart, so a new page cannot quietly become a 404 and
 a removed page cannot quietly stay one.
 
 **Regression test:** ASE-EXPO-02.
+
+---
+
+### ASE-2026-029 — Bulk orders had no audited way to carry a negotiated line price
+
+**Severity:** Low · **Status:** Fixed
+
+**Fixed in:** 2026-12-04, with migration
+`backend/db/sql/072_order_line_price_override.sql`.
+
+ASE-2026-001 closed the client-controlled price loophole: every order line is
+priced from `products.price` on the server, and the client cannot say what it
+costs. That was the right call for a public order form, but it left the
+business with no way to record a price it had agreed with a franchise partner.
+The admin-only price field on the bulk order form was a dead control — the
+value was never sent, so it vanished without a word — and the only way to
+change a line price after the fact was to edit the catalogue, which changes
+every order from then on.
+
+**Fix.** A narrow, audited capability:
+
+- `order_items` gains `original_price` (the catalogue price at the time of the
+  order), `override_reason`, `override_by` and `override_at`.
+  `unit_price` remains the price actually charged, so revenue, customer-spend
+  and product-performance reports keep summing the real number. `unit_cost` is
+  untouched, so COGS and gross margin are unaffected.
+- `PATCH /api/orders/:id/items/prices` sets the price of one or more lines.
+  `authorise("admin")` only — no manager, no store manager. The reason is
+  mandatory, the price may only lower a line (never mark it up), and the whole
+  batch is committed in one transaction with the order total and the audit log.
+- The same is available at creation time through `negotiated_prices` on
+  `POST /api/orders`. For an anonymous caller or a signed-in non-admin the
+  whole request is refused with 403 — deliberately not ignored, because a
+  silently dropped negotiated price is the same silent failure this change
+  exists to remove: the administrator would get a catalogue-priced order
+  and no indication that the price they agreed was lost.
+- Only bulk/franchise orders qualify. A retail order is refused with 403.
+- A later quantity edit by a manager preserves a negotiated line's price and
+  its override metadata. The general item-replacement endpoint still cannot set
+  a price: `unit_price` is not part of `UpdateItemsSchema`.
+
+**Why this is not ASE-2026-001 reopening.** The original finding was that the
+*client* chose the price. Here the price is chosen by an authenticated
+administrator on the server, is bounded by the catalogue price, is recorded
+against the administrator's identity with a mandatory reason, and cannot be
+used on a public or retail order.
+
+**Rollout.** Migration 072 adds the columns and backfills `original_price`
+from `unit_price` for existing lines. Orders created before the migration
+therefore show their charged price as the catalogue price, which is the
+honest reading: nothing was negotiated on them.
+
+**Regression test:** `backend/tests/integration/order-item-price-override.test.ts`
+(11 cases), `frontend/tests/components/OrderTracking.test.tsx` (7 cases),
+`frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases).
 
 ---
 

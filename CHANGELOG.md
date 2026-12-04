@@ -1,5 +1,82 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-04] — An Admin Can Set the Price of a Bulk Order Line (Per Line, With a Reason)
+
+### The problem
+
+**An administrator could not change the price of a bulk order line.** The
+Order Tracking screen had a price box on every line, and it did nothing. The
+number was typed into the browser, sent to the server, and thrown away: the
+server priced the line from the catalogue and the box snapped back to 800. The
+same was true of the admin-only price field on the Bulk Orders form — the
+value never left the page.
+
+The reason is ASE-2026-001. A critical finding had shown that a *customer*
+could put any price on an order — 0.01 ETB for a 3000 ETB product — and that
+price fed the order total, the revenue reports and the affiliate commission
+trigger. The fix removed `unit_price` from the request schema entirely and
+made the server resolve every line from `products.price`. That closed the
+hole, but it also removed the one legitimate use the field had: a price
+agreed with a franchise partner.
+
+Leaving a box that silently discards what you type is the worst of both
+worlds. It looks like the feature exists, and it fails without a word.
+
+### The change
+
+- **A narrow, audited capability.** An administrator can set the price of an
+  individual order line — 800 becomes 700 for that line, not for everything.
+  A reason is mandatory. The catalogue price is kept alongside the charged
+  price, and the administrator's name, the reason and the time are recorded
+  in the audit log.
+- **Admin only.** Not managers, not store managers. The general "modify
+  items" panel still cannot set a price; it is a separate, admin-only
+  endpoint (`PATCH /api/orders/:id/items/prices`), so the ordinary
+  item editor does not become a price editor by accident.
+- **A price can only go down.** A negotiated price above the catalogue is
+  refused (422), so this can never be used to mark a line up.
+- **Bulk and franchise orders only.** A retail order is refused (403).
+  Paid orders and closed orders (delivered, cancelled, returned, issue) are
+  refused too — a price that has already been paid cannot be rewritten after
+  the fact.
+- **One transaction.** The lines, the order total and the audit rows are
+  committed together, so the order can never show one total while the
+  database holds another.
+- **The reports stay right.** `unit_price` remains the price actually
+  charged, so revenue, customer-spend and product-performance reporting keep
+  summing the real number. `unit_cost` is untouched, so gross margin is
+  unaffected.
+- **A later quantity edit does not lose the discount.** When somebody
+  changes the quantity of a negotiated line, the agreed price and its audit
+  metadata stay on it.
+- **The bulk order form works now too.** The admin price field that used to
+  be a dead control sends a real negotiated price, with a reason, on the
+  order it is creating. The catalogue price is shown next to it as the
+  reference. A manager does not see either field.
+- **A refused price says so.** If a request carries a negotiated price and
+  the caller is not an administrator, the request is refused (403) rather
+  than the price being quietly dropped. A silently dropped price is the
+  exact failure this change exists to remove: the administrator would get a
+  catalogue-priced order and no idea that the price they agreed had been
+  lost.
+
+### Verification
+
+- `backend/tests/integration/order-item-price-override.test.ts` — 11 cases:
+  a manager is refused, a reason is required, a price above the catalogue is
+  refused, the price/total/audit move together, a manager's later quantity
+  edit preserves the negotiated price, a paid order is refused, a retail
+  order is refused, and the creation-time path behaves for an admin, a
+  manager and an anonymous caller.
+- `frontend/tests/components/OrderTracking.test.tsx` — the panel appears for
+  an admin on a franchise order, sends the right payload, refuses a missing
+  reason and an over-catalogue price, and does not appear for a manager or
+  on a retail order.
+- `frontend/tests/components/BulkOrdersPage.test.tsx` — the admin sees the
+  negotiated price and reason fields, a manager does not, the payload carries
+  the price and the reason, and the form refuses to submit without a reason
+  or above the catalogue price.
+
 ## [2026-12-01] — The Other Half of the Icon Bug: Cloudflare Was Serving Last Week's Helper Files
 
 ### The problem

@@ -742,11 +742,11 @@ async function createTelegramOrder(order: ParsedTelegramOrder, chatId: string | 
     for (const item of items) {
       await connection.query(
         `INSERT INTO order_items
-           (id, order_id, item_name, package_size, quantity, unit_price, unit_cost, product_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, order_id, item_name, package_size, quantity, unit_price, original_price, unit_cost, product_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           crypto.randomUUID(), orderId, item.name, item.package_size,
-          item.quantity, item.unit_price, item.unit_cost, item.product_id,
+          item.quantity, item.unit_price, item.unit_price, item.unit_cost, item.product_id,
         ]
       );
     }
@@ -2024,11 +2024,12 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
 
       for (const item of items) {
         await connection.query(
-          `INSERT INTO order_items (id, order_id, item_name, package_size, quantity, unit_price, unit_cost, product_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO order_items
+             (id, order_id, item_name, package_size, quantity, unit_price, original_price, unit_cost, product_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             crypto.randomUUID(), orderId, item.name, item.package_size,
-            item.quantity, item.unit_price, item.unit_cost, item.product_id,
+            item.quantity, item.unit_price, item.unit_price, item.unit_cost, item.product_id,
           ]
         );
       }

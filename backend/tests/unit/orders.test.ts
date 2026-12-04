@@ -47,6 +47,13 @@ beforeAll(async () => {
     [hash]
   );
 
+  // A previous interrupted run may have left this uniquely named fixture
+  // behind under another id. Remove that residue first so ON DUPLICATE KEY
+  // cannot silently retain the stale id while this test inserts a new one.
+  await pool.query(
+    `DELETE FROM products WHERE name = ? AND package_size = ? AND id <> ?`,
+    [TEST_PRODUCT_NAME, TEST_PRODUCT_SIZE, TEST_PRODUCT_ID]
+  );
   await pool.query(
     `INSERT INTO products
        (id, name, package_size, price, unit_cost, active, inventory_quantity, low_stock_threshold)

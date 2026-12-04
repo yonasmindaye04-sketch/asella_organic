@@ -114,6 +114,25 @@ const OrderItemSchema = z.object({
   // rejected — the order is simply priced from the catalogue.
 });
 
+/**
+ * ASE-2026-029: an administrator may attach a negotiated price to a line
+ * while the order is being created. The field is declared here so the
+ * request is not silently stripped, but it only has an effect when the
+ * caller is an authenticated administrator — the server refuses the whole
+ * request for anybody else rather than pricing the order from the
+ * catalogue and saying nothing.
+ */
+const NegotiatedPriceSchema = z.object({
+  product_id: z
+    .string()
+    .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "product_id must be a UUID")
+    .optional(),
+  name:         z.string().trim().min(1, "Item name is required"),
+  package_size: z.string().trim().min(1, "Package size is required"),
+  price:        z.coerce.number().nonnegative().max(9999999),
+  reason:       z.string().trim().min(3, "A reason is required").max(255),
+});
+
 export const CreateOrderSchema = z.object({
   customer_name: z.string().trim().min(2, "Name must be at least 2 characters").max(100),
   phone: z
@@ -153,6 +172,10 @@ export const CreateOrderSchema = z.object({
     .array(OrderItemSchema)
     .min(1, "At least one item is required")
     .max(50, "Too many items in one order"),
+  negotiated_prices: z
+    .array(NegotiatedPriceSchema)
+    .max(50, "Too many negotiated prices in one order")
+    .optional(),
 });
 
 // ─── Telegram Mini App Profile ─────────────────────────────────────────────
@@ -187,10 +210,57 @@ export const UpdateStatusSchema = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
+/**
+ * An order_items row id. A shape check rather than z.string().uuid():
+ * imported production rows carry UUID-shaped ids whose version nibble is
+ * not 1-5, and Zod's strict UUID validator refuses those. Refusing the id
+ * would reject the whole request - a manager editing one line would be
+ * unable to edit the order at all. The id is matched against the order's
+ * own rows on the server, so its shape is never the security boundary.
+ */
+const OrderItemIdSchema = z
+  .string()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "Invalid order item id");
+
+/**
+ * The staff editor replaces the complete item list for an order. `id` is the
+ * existing order_items row id. It is not part of CreateOrderSchema: a public
+ * customer must never be able to name an order line they are creating.
+ *
+ * Keeping the id on an update lets the server preserve an administrator's
+ * negotiated price when somebody later changes the quantity of that same
+ * line. Without it, a manager's ordinary quantity edit would replace the
+ * row and silently erase the discount.
+ */
+const UpdateOrderItemSchema = OrderItemSchema.extend({
+  id: OrderItemIdSchema.optional(),
+});
+
 export const UpdateItemsSchema = z.object({
   items: z
-    .array(OrderItemSchema)
+    .array(UpdateOrderItemSchema)
     .min(1, "At least one item is required")
+    .max(50),
+});
+
+/**
+ * ASE-2026-029: an administrator may set the effective price of one order
+ * line. The reason is mandatory so the audit trail explains every discount.
+ *
+ * This schema is used only by the admin-only line-price endpoint. It is not
+ * part of CreateOrderSchema or UpdateItemsSchema, so neither public order
+ * creation nor the general item-replacement endpoint can set a price.
+ */
+export const OrderItemPriceOverrideSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        item_id: OrderItemIdSchema,
+        price: z.coerce.number().nonnegative().max(9999999),
+        reason: z.string().trim().min(3, "A reason is required").max(255),
+      })
+    )
+    .min(1, "At least one price is required")
     .max(50),
 });
 

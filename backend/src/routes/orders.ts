@@ -32,6 +32,7 @@ import {
   CreateOrderSchema,
   UpdateStatusSchema,
   UpdateItemsSchema,
+  OrderItemPriceOverrideSchema,
 } from "../schemas/index.js";
 import {
   sendBackorderAlert,
@@ -47,6 +48,7 @@ import { resolveOrderItems, OrderItemResolutionError }  from "../lib/orderItems.
 import { orderRateLimit, orderTrackRateLimit } from "../middleware/rateLimit.js";
 
 import { verifyJwt } from "../config/jwtSecret.js";
+import { authenticateOptional } from "../middleware/auth.js";
 
 const router = Router();
 
@@ -169,7 +171,7 @@ async function notifyCustomerBySms(params: {
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/orders  — create (public, no auth required)
 // ─────────────────────────────────────────────────────────────────────────────
-router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<void> => {
+router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res: Response): Promise<void> => {
   const log = createLogger(req);
 
   const sanitized =
@@ -177,7 +179,34 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
       ? sanitizeObject(req.body as Record<string, unknown>)
       : req.body;
 
-  const parsed = CreateOrderSchema.safeParse(sanitized);
+  // ASE-2026-029: negotiated_prices is an administrator's capability, and
+  // a request that uses it is refused outright when the caller is not an
+  // administrator.
+  //
+  // It is refused rather than quietly ignored on purpose. If the field
+  // were dropped, an administrator whose session had not attached would
+  // see the order priced from the catalogue and have no way to tell that
+  // the price they agreed was dropped - which is the same silent
+  // failure this whole change exists to remove. A refusal says plainly
+  // that the negotiated price was not applied.
+  const isAdminCaller = req.user?.role === "admin";
+  const hasNegotiatedPrices =
+    !!sanitized &&
+    typeof sanitized === "object" &&
+    Array.isArray((sanitized as Record<string, unknown>).negotiated_prices) &&
+    ((sanitized as Record<string, unknown>).negotiated_prices as unknown[]).length > 0;
+
+  if (!isAdminCaller && hasNegotiatedPrices) {
+    res.status(403).json({
+      success: false,
+      error: "Negotiated prices are available to administrators only",
+    });
+    return;
+  }
+
+  const bodyForValidation = sanitized;
+
+  const parsed = CreateOrderSchema.safeParse(bodyForValidation);
   if (!parsed.success) {
     res.status(422).json({
       success: false,
@@ -187,7 +216,7 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     return;
   }
 
-  const { referral_code, items: itemInputs, ...fields } = parsed.data;
+  const { referral_code, items: itemInputs, negotiated_prices: negotiatedInputs, ...fields } = parsed.data;
 
   // The order id is a database key. It is shown to staff, printed on
   // receipts and used in links, so it cannot be a secret - and for a
@@ -201,16 +230,23 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
   // customer when the order is placed and is required to track it.
   const trackingToken = crypto.randomUUID();
 
-  let staffUserId = null;
-  const token = req.cookies?.access_token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null);
-  if (token) {
-    try {
-      // Rotation-aware: a staff session minted before a secret rotation
-      // still attributes the order to the right user during the window.
-      const payload = verifyJwt<{ id: string }>(token);
-      staffUserId = payload.id;
-    } catch {
-      // Ignore token errors for public endpoint
+  let staffUserId: string | null = null;
+  if (req.user) {
+    // authenticateOptional has already resolved and validated the
+    // session, including the account's active flag and its current
+    // role. This is the identity a negotiated price is attributed to.
+    staffUserId = req.user.id;
+  } else {
+    const token = req.cookies?.access_token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null);
+    if (token) {
+      try {
+        // Rotation-aware: a staff session minted before a secret rotation
+        // still attributes the order to the right user during the window.
+        const payload = verifyJwt<{ id: string }>(token);
+        staffUserId = payload.id;
+      } catch {
+        // Ignore token errors for public endpoint
+      }
     }
   }
 
@@ -225,13 +261,116 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
     // request, so the order total is computed from the RESOLVED lines and
     // not from what the client claimed they cost.
     const items = (await resolveOrderItems(connection, itemInputs)).map((item) => ({
+      // The line id is minted here, before anything is written, so the
+      // audit row for a negotiated price can point at the real
+      // order_items row rather than at a description of it.
+      id:           crypto.randomUUID(),
       name:         item.name,
       package_size: item.packageSize,
       quantity:     item.quantity,
       unit_price:   item.unitPrice,
+      original_price: item.unitPrice,
       product_id:   item.productId,
       unit_cost:    item.unitCost,
+      override_reason: null as string | null,
+      override_by:     null as string | null,
+      override_at:     null as Date | null,
     }));
+
+    // ── Administrator negotiated prices (ASE-2026-029) ─────────────
+    //
+    // An administrator may agree a lower price for a line while the
+    // order is being placed. The catalogue price is kept as
+    // original_price, the agreed price becomes the charged unit_price,
+    // and the reason is written to the audit log next to the line.
+    //
+    // The negotiated price can only lower a line. A price above the
+    // catalogue is refused rather than silently accepted, so this can
+    // never be used to mark a line up.
+    const negotiatedAudits: Array<{
+      record_id: string;
+      old_price: number;
+      new_price: number;
+      reason: string;
+    }> = [];
+
+    if (Array.isArray(negotiatedInputs) && negotiatedInputs.length > 0) {
+      if (!isAdminCaller) {
+        await connection.rollback();
+        res.status(403).json({
+          success: false,
+          error: "Negotiated prices are available to administrators only",
+        });
+        return;
+      }
+
+      const isBulkOrFranchise =
+        String(fields.source || "") === "Franchise_DB" ||
+        String(fields.order_type || "").toLowerCase() === "franchise" ||
+        String(fields.notes || "").includes("Franchise Type:");
+      if (!isBulkOrFranchise) {
+        await connection.rollback();
+        res.status(403).json({
+          success: false,
+          error: "Negotiated prices are available only on bulk or franchise orders",
+        });
+        return;
+      }
+
+      // Each negotiated price consumes one line. An order may hold the
+      // same product twice, so the search has to skip the lines an
+      // earlier price already took - otherwise both prices would land on
+      // the first line and the second line would keep the catalogue
+      // price.
+      const claimedLines = new Set<number>();
+
+      for (const negotiated of negotiatedInputs) {
+        const lineIndex = items.findIndex((item, index) => {
+          if (claimedLines.has(index)) return false;
+          return negotiated.product_id
+            ? String(item.product_id) === String(negotiated.product_id)
+            : item.name === negotiated.name && item.package_size === negotiated.package_size;
+        });
+        if (lineIndex === -1) {
+          await connection.rollback();
+          res.status(422).json({
+            success: false,
+            error: `No line on this order matches ${negotiated.name} (${negotiated.package_size})`,
+          });
+          return;
+        }
+
+        const line = items[lineIndex]!;
+        claimedLines.add(lineIndex);
+        const cataloguePrice = Number(line.original_price);
+        if (negotiated.price > cataloguePrice) {
+          await connection.rollback();
+          res.status(422).json({
+            success: false,
+            error: `The price for ${line.name} (${line.package_size}) cannot exceed its catalogue price of ${cataloguePrice}`,
+          });
+          return;
+        }
+
+        // The catalogue price is not a negotiated price. Leaving the line
+        // alone keeps the audit trail meaningful: it records agreements,
+        // not the absence of one.
+        if (negotiated.price === cataloguePrice) {
+          continue;
+        }
+
+        line.unit_price = negotiated.price;
+        line.override_reason = negotiated.reason;
+        line.override_by = staffUserId;
+        line.override_at = new Date();
+        negotiatedAudits.push({
+          record_id: line.id,
+          old_price: cataloguePrice,
+          new_price: negotiated.price,
+          reason: negotiated.reason,
+        });
+      }
+    }
 
     // ── Hold the stock for this order ─────────────────────────────────
     //
@@ -312,11 +451,32 @@ router.post("/", orderRateLimit, async (req: Request, res: Response): Promise<vo
 
     for (const item of items) {
       await connection.query(
-        `INSERT INTO order_items (id, order_id, item_name, package_size, quantity, unit_price, unit_cost, product_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO order_items
+           (id, order_id, item_name, package_size, quantity, unit_price, original_price, unit_cost, product_id,
+            override_reason, override_by, override_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          crypto.randomUUID(), orderId, item.name, item.package_size,
-          item.quantity, item.unit_price, item.unit_cost, item.product_id,
+          item.id, orderId, item.name, item.package_size,
+          item.quantity, item.unit_price, item.original_price, item.unit_cost, item.product_id,
+          item.override_reason, item.override_by, item.override_at,
+        ]
+      );
+    }
+
+    // The audit trail for a price agreed at creation time. Same action
+    // as a later change, so the history of a line reads the same way
+    // whichever way the price was set.
+    for (const audit of negotiatedAudits) {
+      await connection.query(
+        `INSERT INTO audit_log
+           (table_name, record_id, order_id, actor, action, old_values, new_values)
+         VALUES ('order_items', ?, ?, ?, 'ORDER_ITEM_PRICE_OVERRIDE', ?, ?)`,
+        [
+          audit.record_id,
+          orderId,
+          staffUserId ?? "system",
+          JSON.stringify({ price: audit.old_price, reason: audit.reason }),
+          JSON.stringify({ price: audit.new_price, reason: audit.reason }),
         ]
       );
     }
@@ -699,6 +859,19 @@ function getOrderItemColumns(isStaffCostAuthorized: boolean): string {
     : "id, order_id, product_id, item_name, package_size, quantity, unit_price";
 }
 
+/**
+ * ASE-2026-029: the effective charged price is in unit_price and is
+ * therefore visible to every staff member who can read the order. The
+ * catalogue snapshot and the negotiation audit fields are admin-only.
+ */
+function getOrderItemColumnsForViewer(role: string | undefined): string {
+  const isCostAuthorized = role === "admin" || role === "manager" || role === "tech_support";
+  const columns = getOrderItemColumns(isCostAuthorized);
+  return role === "admin"
+    ? `${columns}, original_price, override_reason, override_by, override_at`
+    : columns;
+}
+
 router.get("/", authenticate,
   // Roles only. The list projects `o.*`, so without a role guard any
   // authenticated principal could dump the whole customer book — name, phone,
@@ -756,7 +929,6 @@ router.get("/", authenticate,
     ) as [any[], any];
     const total = parseInt(countRows[0].count as string, 10);
 
-    const isCostAuth = req.user?.role === "admin" || req.user?.role === "manager" || req.user?.role === "tech_support";
     const [data] = await pool.query(
       `SELECT ${ORDER_SELECT_COLUMNS}, su.full_name AS created_by_staff_name,
               c.referral_code_used, ap.full_name AS affiliate_name, ap.referral_code AS affiliate_code
@@ -773,7 +945,7 @@ router.get("/", authenticate,
     if (data.length > 0) {
       const orderIds = data.map(o => o.id);
       const [itemsData] = await pool.query(
-        `SELECT ${getOrderItemColumns(isCostAuth)} FROM order_items WHERE order_id IN (?)`,
+        `SELECT ${getOrderItemColumnsForViewer(req.user?.role)} FROM order_items WHERE order_id IN (?)`,
         [orderIds]
       ) as [any[], any];
       
@@ -819,7 +991,6 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     const log = createLogger(req);
     try {
-      const isCostAuth = req.user?.role === "admin" || req.user?.role === "manager" || req.user?.role === "tech_support";
       const [orders] = await pool.query(
         `SELECT ${ORDER_SELECT_COLUMNS}, o.tracking_token, su.full_name AS created_by_staff_name,
                 c.referral_code_used, ap.full_name AS affiliate_name, ap.referral_code AS affiliate_code
@@ -845,7 +1016,7 @@ router.get(
         return;
       }
 
-      const [items]    = await pool.query(`SELECT ${getOrderItemColumns(isCostAuth)} FROM order_items WHERE order_id = ?`, [req.params.id]) as [any[], any];
+      const [items]    = await pool.query(`SELECT ${getOrderItemColumnsForViewer(req.user?.role)} FROM order_items WHERE order_id = ?`, [req.params.id]) as [any[], any];
       const [history]  = await pool.query(`SELECT id, order_id, old_status, new_status, changed_by, note, created_at FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC`, [req.params.id]) as [any[], any];
       
       const responseData: Record<string, any> = { ...order, items, history };
@@ -1255,6 +1426,225 @@ router.patch(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
+// PATCH /api/orders/:id/items/prices  — admin-only negotiated prices
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// ASE-2026-029. This endpoint is deliberately separate from
+// PATCH /api/orders/:id/items:
+//
+//   • the item editor is available to managers and store managers, but
+//     only an administrator may set a selling price;
+//   • every changed line is identified by its order_items.id, so two
+//     identical products on one order cannot be confused with each other;
+//   • all lines are validated and committed in one transaction;
+//   • the order total and the audit trail are updated together.
+//
+// The request may only reduce a line to its catalogue snapshot. This is a
+// bulk/wholesale discount, not a way to mark an item up above the catalogue.
+router.patch(
+  "/:id/items/prices",
+  authenticate,
+  authorise("admin"),
+  validate(OrderItemPriceOverrideSchema),
+  async (req: Request, res: Response): Promise<void> => {
+    const log = createLogger(req);
+    const orderId = String(req.params.id);
+    const overrides = req.body.items as Array<{
+      item_id: string;
+      price: number;
+      reason: string;
+    }>;
+    const connection = await pool.getConnection();
+
+    try {
+      await connection.beginTransaction();
+
+      const [orderRows] = await connection.query(
+        `SELECT id, status, payment_status, total, source, order_type,
+                franchise_type, notes
+           FROM orders
+          WHERE id = ? AND deleted_at IS NULL
+          FOR UPDATE`,
+        [orderId]
+      ) as [any[], any];
+
+      if (!orderRows.length) {
+        await connection.rollback();
+        res.status(404).json({ success: false, error: "Order not found" });
+        return;
+      }
+
+      const order = orderRows[0];
+      const isBulkOrFranchiseOrder =
+        order.source === "Franchise_DB" ||
+        String(order.order_type || "").toLowerCase() === "franchise" ||
+        String(order.franchise_type || "").trim() !== "" ||
+        String(order.notes || "").includes("Franchise Type:");
+      if (!isBulkOrFranchiseOrder) {
+        await connection.rollback();
+        res.status(403).json({
+          success: false,
+          error: "Negotiated prices are available only on bulk or franchise orders",
+        });
+        return;
+      }
+
+      const closedStatuses = ["Delivered", "Cancelled", "CANCELLED", "Returned", "Issue"];
+      if (closedStatuses.includes(String(order.status))) {
+        await connection.rollback();
+        res.status(409).json({
+          success: false,
+          error: `A ${order.status} order can no longer have its prices changed`,
+        });
+        return;
+      }
+      if (String(order.payment_status).toLowerCase() === "paid") {
+        await connection.rollback();
+        res.status(409).json({
+          success: false,
+          error: "A paid order can no longer have its prices changed",
+        });
+        return;
+      }
+
+      const itemIds = overrides.map((override) => override.item_id);
+      const [itemRows] = await connection.query(
+        `SELECT id, item_name, package_size, quantity, unit_price, original_price,
+                unit_cost, override_reason, override_by, override_at
+           FROM order_items
+          WHERE order_id = ? AND id IN (?)
+          FOR UPDATE`,
+        [orderId, itemIds]
+      ) as [any[], any];
+
+      if (itemRows.length !== overrides.length) {
+        await connection.rollback();
+        res.status(404).json({
+          success: false,
+          error: "One or more order items were not found on this order",
+        });
+        return;
+      }
+
+      const itemsById = new Map(itemRows.map((item: any) => [String(item.id), item]));
+      const auditRows: Array<{
+        item_id: string;
+        item_name: string;
+        package_size: string;
+        quantity: number;
+        old_price: number;
+        new_price: number;
+        reason: string;
+      }> = [];
+
+      for (const override of overrides) {
+        const item = itemsById.get(override.item_id);
+        if (!item) continue;
+
+        const originalPrice = Number(item.original_price ?? item.unit_price);
+        const oldPrice = Number(item.unit_price);
+        if (override.price > originalPrice) {
+          await connection.rollback();
+          res.status(422).json({
+            success: false,
+            error: `The price for ${item.item_name} (${item.package_size}) cannot exceed its catalogue price of ${originalPrice}`,
+          });
+          return;
+        }
+
+        // Reusing the catalogue price clears the override metadata. A
+        // smaller price keeps the reason and records who applied it.
+        const isClearing = override.price === originalPrice;
+        await connection.query(
+          `UPDATE order_items
+              SET unit_price = ?,
+                  override_reason = ?,
+                  override_by = ?,
+                  override_at = ?
+            WHERE id = ? AND order_id = ?`,
+          [
+            override.price,
+            isClearing ? null : override.reason,
+            isClearing ? null : req.user?.id ?? null,
+            isClearing ? null : new Date(),
+            override.item_id,
+            orderId,
+          ]
+        );
+
+        auditRows.push({
+          item_id: override.item_id,
+          item_name: item.item_name,
+          package_size: item.package_size,
+          quantity: Number(item.quantity),
+          old_price: oldPrice,
+          new_price: override.price,
+          reason: override.reason,
+        });
+      }
+
+      const [totalRows] = await connection.query(
+        `SELECT COALESCE(SUM(quantity * unit_price), 0) AS total
+           FROM order_items
+          WHERE order_id = ?`,
+        [orderId]
+      ) as [any[], any];
+      const newTotal = Number(totalRows[0]?.total ?? 0);
+
+      await connection.query(
+        `UPDATE orders SET total = ?, updated_at = NOW() WHERE id = ?`,
+        [newTotal, orderId]
+      );
+
+      for (const change of auditRows) {
+        await connection.query(
+          `INSERT INTO audit_log
+             (table_name, record_id, order_id, actor, action, old_values, new_values)
+           VALUES ('order_items', ?, ?, ?, 'ORDER_ITEM_PRICE_OVERRIDE', ?, ?)`,
+          [
+            change.item_id,
+            orderId,
+            req.user?.id ?? "system",
+            JSON.stringify({
+              price: change.old_price,
+              reason: change.reason,
+              order_total: Number(order.total),
+            }),
+            JSON.stringify({
+              price: change.new_price,
+              reason: change.reason,
+              order_total: newTotal,
+            }),
+          ]
+        );
+      }
+
+      await connection.commit();
+      log.info("Order item prices overridden", {
+        orderId,
+        changedItems: auditRows.length,
+        oldTotal: Number(order.total),
+        newTotal,
+      });
+      res.json({
+        success: true,
+        data: {
+          id: orderId,
+          total: newTotal,
+          changes: auditRows,
+        },
+      });
+    } catch (err) {
+      await connection.rollback();
+      log.error("Failed to override order item prices", err);
+      res.status(500).json({ success: false, error: "Internal server error" });
+    } finally {
+      connection.release();
+    }
+  }
+);
+
+// ─────────────────────────────────────────────────────────────────────────────
 // PATCH /api/orders/:id/items
 // ─────────────────────────────────────────────────────────────────────────────
 router.patch(
@@ -1266,6 +1656,7 @@ router.patch(
     const log = createLogger(req);
     const { items: itemInputs } = req.body as {
       items: Array<{
+        id?: string;
         product_id?: string;
         name: string;
         package_size: string;
@@ -1304,21 +1695,70 @@ router.patch(
       // delivery time and will deduct whatever is currently in order_items.
       const isDelivered = orderStatus === "Delivered";
 
-      // Resolve the replacement lines before deleting the old ones.
-      const items = (await resolveOrderItems(connection, itemInputs)).map((item) => ({
-        name:         item.name,
-        package_size: item.packageSize,
-        quantity:     item.quantity,
-        unit_price:   item.unitPrice,
-        product_id:   item.productId,
-        unit_cost:    item.unitCost,
-      }));
-
-      // 1. Fetch old items for inventory rebalancing (only needed when Delivered)
+      // Fetch the existing lines before resolving the replacement set. An
+      // existing line keeps its historical charged price and its audited
+      // administrator override when its quantity is edited later. Without
+      // this, a manager's ordinary quantity edit would replace the row at
+      // catalogue price and silently erase a negotiated discount.
       const [oldItemsRows] = await connection.query(
-        `SELECT product_id, quantity FROM order_items WHERE order_id = ?`,
+        `SELECT id, product_id, item_name, package_size, quantity,
+                unit_price, original_price, unit_cost,
+                override_reason, override_by, override_at
+           FROM order_items
+          WHERE order_id = ?
+          FOR UPDATE`,
         [orderId]
       ) as [any[], any];
+      const oldItemsById = new Map(oldItemsRows.map((row: any) => [String(row.id), row]));
+
+      // Resolve the replacement lines before deleting the old ones. The
+      // catalogue still owns every new line; a client cannot choose its
+      // price. Existing lines retain their charged price (ASE-2026-001).
+      const resolvedItems = await resolveOrderItems(connection, itemInputs);
+      const items = resolvedItems.map((item, index) => {
+        const input = itemInputs[index];
+        const old = input?.id ? oldItemsById.get(String(input.id)) : undefined;
+        const sameProduct = Boolean(
+          old &&
+          old.product_id &&
+          item.productId &&
+          String(old.product_id) === String(item.productId)
+        );
+        const hasNegotiatedPrice = Boolean(old?.override_reason);
+
+        // Only a line with an audited negotiated price is pinned here. An
+        // ordinary line keeps the existing behaviour and is resolved from
+        // the current catalogue when the item list is edited.
+        if (sameProduct && hasNegotiatedPrice) {
+          return {
+            id: String(old.id),
+            name: item.name,
+            package_size: item.packageSize,
+            quantity: item.quantity,
+            unit_price: Number(old.unit_price),
+            original_price: Number(old.original_price ?? old.unit_price),
+            product_id: item.productId,
+            unit_cost: Number(old.unit_cost ?? item.unitCost),
+            override_reason: old.override_reason ?? null,
+            override_by: old.override_by ?? null,
+            override_at: old.override_at ?? null,
+          };
+        }
+
+        return {
+          id: null,
+          name: item.name,
+          package_size: item.packageSize,
+          quantity: item.quantity,
+          unit_price: item.unitPrice,
+          original_price: item.unitPrice,
+          product_id: item.productId,
+          unit_cost: item.unitCost,
+          override_reason: null,
+          override_by: null,
+          override_at: null,
+        };
+      });
 
       // ── Adjust the hold (ASE-2026-017) ────────────────────────────
       //
@@ -1396,11 +1836,15 @@ router.patch(
         }
 
         await connection.query(
-          `INSERT INTO order_items (id, order_id, item_name, package_size, quantity, unit_price, unit_cost, product_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO order_items
+             (id, order_id, item_name, package_size, quantity, unit_price,
+              original_price, unit_cost, product_id,
+              override_reason, override_by, override_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
-            crypto.randomUUID(), orderId, item.name, item.package_size,
-            item.quantity, item.unit_price, item.unit_cost, item.product_id,
+            item.id ?? crypto.randomUUID(), orderId, item.name, item.package_size,
+            item.quantity, item.unit_price, item.original_price, item.unit_cost, item.product_id,
+            item.override_reason, item.override_by, item.override_at,
           ]
         );
       }
