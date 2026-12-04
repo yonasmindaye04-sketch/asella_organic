@@ -62,7 +62,7 @@ worlds. It looks like the feature exists, and it fails without a word.
 
 ### Verification
 
-- `backend/tests/integration/order-item-price-override.test.ts` — 11 cases:
+- `backend/tests/integration/order-item-price-override.test.ts` — 12 cases:
   a manager is refused, a reason is required, a price above the catalogue is
   refused, the price/total/audit move together, a manager's later quantity
   edit preserves the negotiated price, a paid order is refused, a retail
