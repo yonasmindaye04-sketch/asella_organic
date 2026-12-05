@@ -180,6 +180,10 @@ const BulkOrdersPage: React.FC = () => {
         city: formData.city,
         location: formData.location,
         order_type: formData.orderType,
+        // The durable bulk/franchise marker. The notes line is kept for
+        // older readers and for the printed order, but the column is
+        // what survives a status update.
+        franchise_type: formData.franchiseType,
         notes: finalNotes,
         items: orderItems,
         ...(negotiatedItems.length > 0
@@ -252,7 +256,7 @@ const BulkOrdersPage: React.FC = () => {
 
               <div className="col-span-1 md:col-span-1">
                 <label className="block text-[10px] font-mono font-bold text-obsidian dark:text-white uppercase tracking-widest mb-1.5 ml-1">Franchise Type</label>
-                <select value={formData.franchiseType} onChange={e => setFormData({...formData, franchiseType: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm">
+                <select aria-label="Franchise Type" value={formData.franchiseType} onChange={e => setFormData({...formData, franchiseType: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-[#d4ecd4] dark:border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-sm">
                   <option>Cosmetics Store</option>
                   <option>Pharmacy</option>
                   <option>Retail Store</option>

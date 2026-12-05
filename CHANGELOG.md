@@ -1,5 +1,61 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-04] — A Bulk Order Stops Forgetting It Is a Bulk Order
+
+### The problem
+
+A bulk/franchise order was a bulk order only because its `notes` contained a
+line like `Franchise Type: Distributor`. Advancing the order replaced the whole
+notes column with the new status note. The marker vanished, the order became
+indistinguishable from a retail order, the admin price panel disappeared on the
+next open, and `PATCH /api/orders/:id/items/prices` answered 403. The negotiated
+price was still on the line, but there was no way left to change it.
+
+Two smaller faults shared the same panel: `price` was validated as
+`nonnegative`, so an emptied box (which arrives as `0`) silently made a line
+free; and the drawer offered the price box on paid and closed orders whose
+prices the API refuses to change.
+
+### The change
+
+- **Identity is a column.** `orders.franchise_type` is written when the order is
+  created and read by the notification route, the API gate and the drawer. The
+  `notes` marker is still accepted for orders created before the migration.
+- **Migration 073** (`backend/db/sql/073_order_franchise_type.sql`) adds the
+  column if an install lacks it and copies the marker out of `notes` for every
+  order that still carries one — case-insensitive, first line only, CRLF safe.
+- **An administrator can repair the rest.** `PATCH /api/orders/:id/franchise-type`
+  (admin, audited as `ORDER_FRANCHISE_TYPE_UPDATED`) classifies an order whose
+  marker was already overwritten. The drawer exposes it as "Bulk or franchise
+  order? Enable negotiated prices". Clearing the classification is refused while
+  the order still carries a negotiated line, so prices cannot be orphaned.
+- **Notes are appended, never replaced.** Status changes and staff notes add a
+  line; customer instructions and earlier history survive.
+- **A negotiated price must be greater than zero.** Rejected by the schema on
+  both write paths and by the drawer before a request is sent.
+- **The panel says when prices are final** — paid, delivered, cancelled, returned
+  or issue — instead of collecting a 409.
+
+### Verification
+
+- Migration dry-run on the test database: `franchise_type` created, 8 orders
+  backfilled from notes, no rows left with an empty value.
+- `order-item-price-override.test.ts` — 27 cases, including notes preservation,
+  the reclassification endpoint and its 403/409 paths.
+- Backend unit 34 suites / 550 tests; frontend 15 files / 124 tests.
+- Integration 28 suites: 392 passed, 7 skipped; the 2 failures in
+  `telegram.test.ts` are 30 s test timeouts waiting on `api.telegram.org`, which
+  this machine cannot reach — the handler itself logs "Fully completed
+  successfully".
+- `tsc --noEmit` and `eslint` clean on both workspaces.
+
+### Deploy notes
+
+- **Run migration 073 before restarting the backend.** The new bundle writes
+  `franchise_type` on every order INSERT; without the column, order creation
+  fails with `#1054 Unknown column 'franchise_type'`.
+- Frontend and backend ship together: the drawer calls the new endpoint and
+  reads `franchise_type` as the authoritative marker.
 ## [2026-12-04] — A Backorder No Longer White-Screens Order Tracking
 
 ### The problem

@@ -153,7 +153,9 @@ export type OrderDestination =
 
 export interface OrderRoutingInput {
   city?: unknown;
+  source?: unknown;
   order_type?: unknown;
+  franchise_type?: unknown;
   notes?: unknown;
 }
 
@@ -197,9 +199,70 @@ function normalizeOrderType(orderType: unknown): string {
   return typeof orderType === "string" ? orderType.trim().toLowerCase() : "";
 }
 
-/** True when the order is marked as a franchise/bulk order. */
+/** True when the order's notes carry a "Franchise Type:" marker. */
 export function isFranchiseOrder(notes: unknown): boolean {
   return typeof notes === "string" && notes.includes("Franchise Type:");
+}
+
+/**
+ * The franchise type recorded in an order's notes, if there is one.
+ *
+ * "Franchise Type: Distributor" on its own line was how the first bulk
+ * orders carried this value. Migration 073 copies it into its own column
+ * so a later edit to the notes cannot take it away.
+ */
+export function franchiseTypeFromNotes(notes: unknown): string | null {
+  if (typeof notes !== "string") return null;
+  // Horizontal whitespace only: \s* would cross the newline and take the
+  // next line as the value when the marker is left empty.
+  const match = notes.match(/Franchise Type:[ \t]*([^\r\n]*)/i);
+  const value = match?.[1]?.trim();
+  return value ? value : null;
+}
+
+/**
+ * Remove the legacy "Franchise Type:" line from notes, keeping everything
+ * else the customer or staff wrote.
+ *
+ * Clearing the classification column is not enough on its own: the notes
+ * marker is the historical fallback, so a cleared order would still count
+ * as a franchise order and the negotiated-price panel would stay open.
+ * The two copies have to be cleared together.
+ */
+export function removeFranchiseTypeFromNotes(notes: unknown): string | null {
+  if (typeof notes !== "string") return null;
+  const remaining = notes
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*franchise type\s*:/i.test(line))
+    .join("\n")
+    .trim();
+  return remaining || null;
+}
+
+/**
+ * True when the order is a bulk/franchise order - one of the orders an
+ * administrator may give a negotiated price (ASE-2026-029).
+ *
+ * `franchise_type` is the marker that matters: it is a column, written
+ * when the order is created, and no later edit can erase it. The other
+ * shapes are historical, kept so rows placed before migration 073 keep
+ * working. Reading only the notes marker was the bug: the first status
+ * update replaced the notes, the order instantly became a retail order,
+ * and its negotiated-price panel disappeared with the marker.
+ */
+export function isBulkOrFranchiseOrder(order: {
+  source?: unknown;
+  order_type?: unknown;
+  franchise_type?: unknown;
+  notes?: unknown;
+}): boolean {
+  if (typeof order.franchise_type === "string" && order.franchise_type.trim() !== "") {
+    return true;
+  }
+  if (String(order.source ?? "") === "Franchise_DB") return true;
+  const type = normalizeOrderType(order.order_type);
+  if (type === "franchise" || type === "bulk") return true;
+  return franchiseTypeFromNotes(order.notes) !== null;
 }
 
 /**
@@ -210,7 +273,7 @@ export function isFranchiseOrder(notes: unknown): boolean {
  * the customer collects it in store.
  */
 export function classifyOrderDestination(input: OrderRoutingInput): OrderDestination {
-  if (isFranchiseOrder(input.notes)) {
+  if (isBulkOrFranchiseOrder(input)) {
     return { kind: "admin_franchise" };
   }
 

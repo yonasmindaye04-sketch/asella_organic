@@ -107,6 +107,9 @@ describe("BulkOrdersPage — negotiated prices", () => {
   it("sends the negotiated price and the reason with the order", async () => {
     renderBulkOrders("admin");
     await fillLine("700");
+    fireEvent.change(screen.getByLabelText("Franchise Type"), {
+      target: { value: "Pharmacy" },
+    });
     fireEvent.change(screen.getByLabelText(/Negotiated Price Reason/i), {
       target: { value: "Annual partner agreement" },
     });
@@ -128,6 +131,10 @@ describe("BulkOrdersPage — negotiated prices", () => {
         (c: unknown[]) => c[0] === "/api/orders"
       );
       expect(call).toBeDefined();
+      // The durable marker travels with the order; the notes line is only
+      // the compatibility copy.
+      expect((call?.[1] as any).franchise_type).toBe("Pharmacy");
+      expect((call?.[1] as any).notes).toContain("Franchise Type: Pharmacy");
       expect((call?.[1] as any).negotiated_prices).toEqual([
         {
           product_id: MOCK_PRODUCTS[0].id,

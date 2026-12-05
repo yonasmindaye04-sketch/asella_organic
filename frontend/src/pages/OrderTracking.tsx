@@ -44,6 +44,7 @@ interface Order {
   order_type?: string;
   franchise_type?: string | null;
   status: string;
+  payment_status?: string;
   source: string;
   total_amount?: number;
   total: number;
@@ -151,11 +152,17 @@ const SOURCE_BADGES: Record<string, string> = {
 };
 
 const normalizeStatus = (status?: string) => LEGACY_STATUS_MAP[status || ''] || status || 'Pending';
-const isFranchiseOrder = (order: Order) =>
-  order.source === 'Franchise_DB' ||
-  (order.order_type || '').toLowerCase() === 'franchise' ||
-  Boolean((order.franchise_type || '').trim()) ||
-  (order.notes || '').includes('Franchise Type:');
+const isFranchiseOrder = (order: Order) => {
+  const type = (order.order_type || '').toLowerCase();
+  return order.source === 'Franchise_DB' ||
+    type === 'franchise' ||
+    type === 'bulk' ||
+    Boolean((order.franchise_type || '').trim()) ||
+    (order.notes || '').includes('Franchise Type:');
+};
+const FRANCHISE_TYPES = ['Cosmetics Store', 'Pharmacy', 'Retail Store', 'Distributor'];
+/** Statuses whose prices the API treats as final (mirrors the route). */
+const PRICE_LOCKED_STATUSES = ['Delivered', 'Cancelled', 'CANCELLED', 'Returned', 'Issue'];
 const getSourceKey = (order: Order) => isFranchiseOrder(order) ? '_franchise' : (order.source || 'other');
 const getSourceLabel = (order: Order) => SOURCE_LABELS[getSourceKey(order)] || order.source || 'Other';
 const getSourceBadge = (order: Order) => SOURCE_BADGES[getSourceKey(order)] || SOURCE_BADGES.other;
@@ -258,6 +265,22 @@ const OrderTracking: React.FC = () => {
   // confused with each other.
   const [priceOverrides, setPriceOverrides] = useState<Record<string, { price: string; reason: string }>>({});
   const [savingPrices, setSavingPrices] = useState(false);
+  // Recovery path for an order whose bulk/franchise marker was lost
+  // before migration 073. Admin-only, audited server-side.
+  const [franchiseSetupOpen, setFranchiseSetupOpen] = useState(false);
+  const [franchiseTypeDraft, setFranchiseTypeDraft] = useState('');
+  const [savingFranchiseType, setSavingFranchiseType] = useState(false);
+
+  // The API treats a closed or paid order's prices as final. Say so in
+  // the panel instead of letting the administrator type a price and
+  // collect a 409.
+  const priceLockReason = selectedOrder
+    ? PRICE_LOCKED_STATUSES.includes(normalizeStatus(selectedOrder.status))
+      ? `This order is ${normalizeStatus(selectedOrder.status)}; its prices are final.`
+      : (selectedOrder.payment_status || '').toLowerCase() === 'paid'
+        ? 'This order is paid; its prices are final.'
+        : ''
+    : '';
   
   const [staffId, setStaffId] = useState(() => {
     try { 
@@ -722,16 +745,25 @@ const OrderTracking: React.FC = () => {
       .map(item => {
         const itemId = item.id as string;
         const draft = priceOverrides[itemId];
+        const rawPrice = String(draft.price).trim();
         return {
           item_id: itemId,
-          price: Number(draft.price),
+          // Do not coerce a blank box to 0. Number('') is 0, and 0 used
+          // to be accepted as a price: clearing the field and saving
+          // silently made the line free.
+          price: rawPrice === '' ? Number.NaN : Number(rawPrice),
           reason: draft.reason.trim(),
         };
-      })
-      .filter(change => Number.isFinite(change.price) && change.price >= 0);
+      });
 
     if (changes.length === 0) {
       alert('Enter at least one valid negotiated price.');
+      return;
+    }
+
+    const invalidPrice = changes.find(change => !Number.isFinite(change.price) || change.price <= 0);
+    if (invalidPrice) {
+      alert('Enter a price greater than 0 for every negotiated line.');
       return;
     }
 
@@ -771,6 +803,35 @@ const OrderTracking: React.FC = () => {
     }
   };
 
+
+  /**
+   * Classify an order as bulk/franchise, which unlocks the negotiated
+   * price panel. This is the repair path for orders whose only marker
+   * ("Franchise Type:" in notes) was erased by a status update before
+   * migration 073.
+   */
+  const markAsFranchise = async () => {
+    if (!selectedOrder || !franchiseTypeDraft) return;
+    setSavingFranchiseType(true);
+    try {
+      const res = await api.patch(`/api/orders/${selectedOrder.id}/franchise-type`, {
+        franchise_type: franchiseTypeDraft,
+      });
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to classify the order');
+      }
+      const updatedOrder = (await api.get<Order>(`/api/orders/${selectedOrder.id}`)).data;
+      if (updatedOrder) setSelectedOrder(updatedOrder);
+      setFranchiseSetupOpen(false);
+      setFranchiseTypeDraft('');
+      await fetchOrders();
+    } catch (err: any) {
+      console.error(err);
+      alert(err.response?.data?.error || err.message || 'Failed to classify the order');
+    } finally {
+      setSavingFranchiseType(false);
+    }
+  };
 
   const doExport = () => {
     if (!isAdmin) return;
@@ -1195,6 +1256,58 @@ const OrderTracking: React.FC = () => {
                         </div>
                       )}
 
+                      {isAdmin && !isFranchiseOrder(selectedOrder) && (
+                        <div className="mt-3 rounded-lg border border-dashed border-[#ddeedd] bg-[#f8fbf8] p-3">
+                          {!franchiseSetupOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => setFranchiseSetupOpen(true)}
+                              className="text-[10px] font-bold text-[#2e7d32] hover:underline flex items-center gap-1"
+                            >
+                              <span className="material-symbols-outlined text-[13px]">sell</span>
+                              Bulk or franchise order? Enable negotiated prices
+                            </button>
+                          ) : (
+                            <>
+                              <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#2e7d32] mb-1">
+                                Bulk / Franchise Classification
+                              </div>
+                              <p className="text-[10px] text-[#607d66] mb-2 leading-relaxed">
+                                Classify this order to unlock negotiated prices. The change is recorded in the audit log.
+                              </p>
+                              <div className="flex gap-2">
+                                <select
+                                  value={franchiseTypeDraft}
+                                  onChange={e => setFranchiseTypeDraft(e.target.value)}
+                                  aria-label="Franchise type"
+                                  className="flex-1 px-2 py-1.5 border-[1.5px] border-[#ddeedd] rounded text-[11px] bg-white focus:border-[#2e7d32] focus:outline-none"
+                                >
+                                  <option value="">Select type…</option>
+                                  {FRANCHISE_TYPES.map(type => (
+                                    <option key={type} value={type}>{type}</option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={markAsFranchise}
+                                  disabled={!franchiseTypeDraft || savingFranchiseType}
+                                  className="px-3 py-1.5 rounded bg-[#065f46] text-white text-[11px] font-extrabold hover:bg-[#044e3a] disabled:opacity-50 transition"
+                                >
+                                  {savingFranchiseType ? 'Saving…' : 'Classify'}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => { setFranchiseSetupOpen(false); setFranchiseTypeDraft(''); }}
+                                className="mt-2 text-[10px] text-[#607d66] hover:underline"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+
                       {isAdmin && isFranchiseOrder(selectedOrder) && (
                         <div className="mt-3 rounded-lg border border-[#ddeedd] bg-white p-3">
                           <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#2e7d32] flex items-center gap-1.5 mb-1">
@@ -1219,9 +1332,10 @@ const OrderTracking: React.FC = () => {
                                   <div className="grid grid-cols-2 gap-2">
                                     <input
                                       type="number"
-                                      min="0"
+                                      min="0.01"
                                       max={cataloguePrice}
                                       step="0.01"
+                                      disabled={Boolean(priceLockReason)}
                                       value={draft?.price ?? ''}
                                       onChange={e => setPriceOverrides(current => ({
                                         ...current,
@@ -1237,6 +1351,7 @@ const OrderTracking: React.FC = () => {
                                     <input
                                       type="text"
                                       maxLength={255}
+                                      disabled={Boolean(priceLockReason)}
                                       value={draft?.reason ?? ''}
                                       onChange={e => setPriceOverrides(current => ({
                                         ...current,
@@ -1254,15 +1369,22 @@ const OrderTracking: React.FC = () => {
                               );
                             })}
                           </div>
-                          <button
-                            type="button"
-                            onClick={saveNegotiatedPrices}
-                            disabled={savingPrices || (selectedOrder.items || []).length === 0}
-                            className="mt-3 w-full p-2 rounded-lg bg-[#065f46] text-white text-[12px] font-extrabold hover:bg-[#044e3a] disabled:opacity-50 transition flex items-center justify-center gap-1.5"
-                          >
-                            <span className="material-symbols-outlined text-[14px]">save</span>
-                            {savingPrices ? 'Saving Prices...' : 'Save Negotiated Prices'}
-                          </button>
+                          {priceLockReason ? (
+                            <p className="mt-3 text-[10px] font-bold text-[#92400e] flex items-center gap-1">
+                              <span className="material-symbols-outlined text-[13px]">lock</span>
+                              {priceLockReason}
+                            </p>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={saveNegotiatedPrices}
+                              disabled={savingPrices || (selectedOrder.items || []).length === 0}
+                              className="mt-3 w-full p-2 rounded-lg bg-[#065f46] text-white text-[12px] font-extrabold hover:bg-[#044e3a] disabled:opacity-50 transition flex items-center justify-center gap-1.5"
+                            >
+                              <span className="material-symbols-outlined text-[14px]">save</span>
+                              {savingPrices ? 'Saving Prices...' : 'Save Negotiated Prices'}
+                            </button>
+                          )}
                         </div>
                       )}
                     </>

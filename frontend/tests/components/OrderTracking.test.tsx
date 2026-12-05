@@ -390,6 +390,226 @@ describe("OrderTracking — negotiated prices (admin only)", () => {
     });
     expect(screen.queryByText("Negotiated Prices (Admin Only)")).not.toBeInTheDocument();
   });
+
+  it("refuses a blank price instead of saving the line as free", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await openFranchiseDrawer();
+
+    // A reason without a price used to be submitted as price 0, because
+    // Number('') is 0 and the server accepted 0.
+    fireEvent.change(screen.getByLabelText("Negotiated price reason for Moringa Powder"), {
+      target: { value: "Volume discount" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save negotiated prices/i }));
+
+    expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/greater than 0/i));
+    expect(
+      mockApi.patch.mock.calls.some((c: unknown[]) => c[0] === "/api/orders/ORD-004/items/prices")
+    ).toBe(false);
+    alertSpy.mockRestore();
+  });
+
+  it("shows why a delivered order cannot be repriced", async () => {
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-004")) {
+        return Promise.resolve({ success: true, data: { ...FRANCHISE_ORDER, status: "Delivered" } });
+      }
+      return Promise.resolve({
+        success: true,
+        data: MOCK_ORDERS,
+        meta: { pages: 1, total: MOCK_ORDERS.length, page: 1, limit: 2000 },
+      });
+    });
+
+    await openFranchiseDrawer();
+
+    expect(screen.getByText(/prices are final/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Negotiated price for Moringa Powder")).toBeDisabled();
+    expect(screen.getByLabelText("Negotiated price reason for Moringa Powder")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /save negotiated prices/i })).not.toBeInTheDocument();
+  });
+
+  it("shows why a paid order cannot be repriced", async () => {
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-004")) {
+        return Promise.resolve({
+          success: true,
+          data: { ...FRANCHISE_ORDER, payment_status: "Paid" },
+        });
+      }
+      return Promise.resolve({
+        success: true,
+        data: MOCK_ORDERS,
+        meta: { pages: 1, total: MOCK_ORDERS.length, page: 1, limit: 2000 },
+      });
+    });
+
+    await openFranchiseDrawer();
+
+    expect(screen.getByText(/order is paid; its prices are final/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Negotiated price for Moringa Powder")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /save negotiated prices/i })).not.toBeInTheDocument();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Repairing a bulk order whose notes marker was erased (migration 073)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("OrderTracking — bulk/franchise classification (admin)", () => {
+  const CLASSIFIED_BULK_ORDER = {
+    id: "ORD-005",
+    customer_name: "Classified Bulk",
+    phone: "+251955",
+    city: "Addis",
+    source: "other",
+    order_type: "pickup",
+    status: "Processing",
+    total: 800,
+    // The status update replaced the notes, so the old marker is gone.
+    notes: "[Status → Processing by staff]",
+    franchise_type: "Distributor",
+    created_at: new Date().toISOString(),
+    items: [
+      {
+        id: "ITEM-005",
+        item_name: "Moringa Powder",
+        package_size: "500g",
+        quantity: 1,
+        unit_price: 800,
+        original_price: 800,
+        override_reason: null,
+      },
+    ],
+  };
+
+  const RETAIL_TO_CLASSIFY = {
+    id: "ORD-006",
+    customer_name: "Retail To Classify",
+    phone: "+251966",
+    city: "Addis",
+    source: "website",
+    order_type: "pickup",
+    status: "Pending",
+    total: 800,
+    notes: "ordinary retail order",
+    franchise_type: null as string | null,
+    created_at: new Date().toISOString(),
+    items: [
+      {
+        id: "ITEM-006",
+        item_name: "Moringa Powder",
+        package_size: "500g",
+        quantity: 1,
+        unit_price: 800,
+        original_price: 800,
+        override_reason: null,
+      },
+    ],
+  };
+
+  let classifiedAs: string | null = null;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    classifiedAs = null;
+
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-005")) {
+        return Promise.resolve({ success: true, data: CLASSIFIED_BULK_ORDER });
+      }
+      if (url.includes("/api/orders/ORD-006")) {
+        return Promise.resolve({
+          success: true,
+          data: { ...RETAIL_TO_CLASSIFY, franchise_type: classifiedAs },
+        });
+      }
+      return Promise.resolve({
+        success: true,
+        data: [CLASSIFIED_BULK_ORDER, RETAIL_TO_CLASSIFY],
+        meta: { pages: 1, total: 2, page: 1, limit: 2000 },
+      });
+    });
+
+    mockApi.patch.mockImplementation((url: string, body: any) => {
+      if (url.endsWith("/franchise-type")) {
+        classifiedAs = body.franchise_type;
+      }
+      return Promise.resolve({ success: true, data: { id: "ORD-006", total: 700, changes: [] } });
+    });
+  });
+
+  it("shows the price panel from franchise_type even when the notes marker is gone", async () => {
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Classified Bulk")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Classified Bulk"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Negotiated Prices (Admin Only)")).toBeInTheDocument();
+    });
+  });
+
+  it("lets an administrator classify a retail order and reveals the price panel", async () => {
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Retail To Classify")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Retail To Classify"));
+
+    const openButton = await screen.findByRole("button", { name: /bulk or franchise order/i });
+    expect(screen.queryByText("Negotiated Prices (Admin Only)")).not.toBeInTheDocument();
+    fireEvent.click(openButton);
+
+    fireEvent.change(screen.getByLabelText("Franchise type"), { target: { value: "Pharmacy" } });
+    fireEvent.click(screen.getByRole("button", { name: /^classify$/i }));
+
+    await waitFor(() => {
+      const call = mockApi.patch.mock.calls.find(
+        (c: unknown[]) => c[0] === "/api/orders/ORD-006/franchise-type"
+      );
+      expect(call?.[1]).toEqual({ franchise_type: "Pharmacy" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Negotiated Prices (Admin Only)")).toBeInTheDocument();
+    });
+  });
+
+  it("shows the server's refusal and keeps the price panel closed", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    mockApi.patch.mockImplementation((url: string) => {
+      if (url.endsWith("/franchise-type")) {
+        return Promise.resolve({
+          success: false,
+          error: "This order still carries a negotiated price",
+        });
+      }
+      return Promise.resolve({ success: true, data: {} });
+    });
+
+    renderOrderTracking("admin");
+    await waitFor(() => expect(screen.getByText("Retail To Classify")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Retail To Classify"));
+
+    fireEvent.click(await screen.findByRole("button", { name: /bulk or franchise order/i }));
+    fireEvent.change(screen.getByLabelText("Franchise type"), { target: { value: "Pharmacy" } });
+    fireEvent.click(screen.getByRole("button", { name: /^classify$/i }));
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledWith("This order still carries a negotiated price");
+    });
+    expect(screen.queryByText("Negotiated Prices (Admin Only)")).not.toBeInTheDocument();
+    alertSpy.mockRestore();
+  });
+
+  it("does not offer the repair control to a manager", async () => {
+    renderOrderTracking("manager");
+    await waitFor(() => expect(screen.getByText("Retail To Classify")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Retail To Classify"));
+
+    await waitFor(() => {
+      expect(screen.getByText("ordinary retail order")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /bulk or franchise order/i })).not.toBeInTheDocument();
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

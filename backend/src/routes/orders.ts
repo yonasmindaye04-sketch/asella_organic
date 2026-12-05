@@ -33,13 +33,19 @@ import {
   UpdateStatusSchema,
   UpdateItemsSchema,
   OrderItemPriceOverrideSchema,
+  OrderFranchiseTypeSchema,
 } from "../schemas/index.js";
 import {
   sendBackorderAlert,
   sendSimpleMessage,
   sendTelegramToCustomer,
 } from "../lib/telegram.js";
-import { routeOrderNotifications } from "../lib/orderRouting.js";
+import {
+  franchiseTypeFromNotes,
+  isBulkOrFranchiseOrder,
+  removeFranchiseTypeFromNotes,
+  routeOrderNotifications,
+} from "../lib/orderRouting.js";
 import { mirrorToSheets, mirrorOrderStatusToSheets, mirrorOrderDeletionToSheets } from "../lib/sheets.js";
 import { sanitizeObject, randomId }   from "../lib/security.js";
 import { createLogger }               from "../lib/logger.js";
@@ -51,6 +57,22 @@ import { verifyJwt } from "../config/jwtSecret.js";
 import { authenticateOptional } from "../middleware/auth.js";
 
 const router = Router();
+
+/**
+ * Add a line to an order's notes, keeping what is already there.
+ *
+ * Notes are a log, not a field: customer instructions, the bulk
+ * "Franchise Type:" marker and every status note share the column. The
+ * old UPDATE replaced the whole value with the newest note, so the
+ * first status change erased the order's history - and, for a bulk
+ * order, the marker that unlocked its negotiated-price panel.
+ */
+function appendOrderNote(existing: unknown, note: unknown): string | null {
+  const addition = typeof note === "string" ? note.trim() : "";
+  const base = typeof existing === "string" ? existing.trim() : "";
+  if (!addition) return base || null;
+  return base ? `${base}\n${addition}` : addition;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Customer in-app notification helper
@@ -218,6 +240,16 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
 
   const { referral_code, items: itemInputs, negotiated_prices: negotiatedInputs, ...fields } = parsed.data;
 
+  // Bulk/franchise identity belongs on the order row, not only in the
+  // free-text notes. Clients from before migration 073 still send the
+  // "Franchise Type:" line in notes, so read that as a fallback - but
+  // write the column whenever we can, because it is what the pricing
+  // gate and the admin UI trust.
+  const franchiseType =
+    (fields.franchise_type && fields.franchise_type.trim()) ||
+    franchiseTypeFromNotes(fields.notes) ||
+    null;
+
   // The order id is a database key. It is shown to staff, printed on
   // receipts and used in links, so it cannot be a secret - and for a
   // long time it was also the thing that opened the public tracking
@@ -304,10 +336,12 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
         return;
       }
 
-      const isBulkOrFranchise =
-        String(fields.source || "") === "Franchise_DB" ||
-        String(fields.order_type || "").toLowerCase() === "franchise" ||
-        String(fields.notes || "").includes("Franchise Type:");
+      const isBulkOrFranchise = isBulkOrFranchiseOrder({
+        source: fields.source,
+        order_type: fields.order_type,
+        franchise_type: franchiseType,
+        notes: fields.notes,
+      });
       if (!isBulkOrFranchise) {
         await connection.rollback();
         res.status(403).json({
@@ -428,13 +462,13 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
     await connection.query(
       `INSERT INTO orders
          (id, source, customer_name, phone, location, city, gender, age_group,
-          order_type, status, total, notes, customer_id, delivery_date, payment_status,
+          order_type, franchise_type, status, total, notes, customer_id, delivery_date, payment_status,
           created_by_staff_id, tracking_token, stock_status, backorder_items)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
       [
         orderId, fields.source, fields.customer_name, fields.phone,
         cleanLocation, cleanCity, fields.gender ?? null,
-        fields.age_group ?? null, fields.order_type, total,
+        fields.age_group ?? null, fields.order_type, franchiseType, total,
         fields.notes ?? null, customerId, fields.delivery_date ?? null, staffUserId,
         trackingToken, stockStatus,
         backorderedItems.length > 0 ? JSON.stringify(backorderedItems) : null,
@@ -1157,7 +1191,7 @@ router.patch(
       // customer_id, telegram_chat_id, created_by_staff_id, and order_type
       const [currentRows] = await conn.query(
         `SELECT status, phone, customer_name, customer_id, telegram_chat_id, total, created_by_staff_id, order_type,
-                backorder_items
+                notes, backorder_items
          FROM orders WHERE id = ? AND deleted_at IS NULL FOR UPDATE`,
         [orderId]
       ) as [any[], any];
@@ -1336,10 +1370,16 @@ router.patch(
       // parallel requests to "Delivered" is answered by one real
       // transition and a set of no-ops, and the customer should hear about
       // it once.
+      // Append the note to the order's notes; never replace them.
+      // Replacing erased the customer's instructions and the bulk
+      // "Franchise Type:" marker on the first status change, which
+      // silently removed the negotiated-price panel from the drawer.
+      const nextNotes = appendOrderNote(current.notes, note);
+
       if (current.status !== status) {
         await conn.query(
-          `UPDATE orders SET status = ?, notes = IFNULL(?, notes), updated_at = NOW() WHERE id = ?`,
-          [status, note ?? null, orderId]
+          `UPDATE orders SET status = ?, notes = ?, updated_at = NOW() WHERE id = ?`,
+          [status, nextNotes, orderId]
         );
 
         await conn.query(
@@ -1356,8 +1396,8 @@ router.patch(
       } else if (note) {
         // Nothing about the status changed, but a note was attached.
         await conn.query(
-          `UPDATE orders SET notes = IFNULL(?, notes), updated_at = NOW() WHERE id = ?`,
-          [note, orderId]
+          `UPDATE orders SET notes = ?, updated_at = NOW() WHERE id = ?`,
+          [nextNotes, orderId]
         );
       }
 
@@ -1513,12 +1553,7 @@ router.patch(
       }
 
       const order = orderRows[0];
-      const isBulkOrFranchiseOrder =
-        order.source === "Franchise_DB" ||
-        String(order.order_type || "").toLowerCase() === "franchise" ||
-        String(order.franchise_type || "").trim() !== "" ||
-        String(order.notes || "").includes("Franchise Type:");
-      if (!isBulkOrFranchiseOrder) {
+      if (!isBulkOrFranchiseOrder(order)) {
         await connection.rollback();
         res.status(403).json({
           success: false,
@@ -1675,6 +1710,105 @@ router.patch(
     } catch (err) {
       await connection.rollback();
       log.error("Failed to override order item prices", err);
+      res.status(500).json({ success: false, error: "Internal server error" });
+    } finally {
+      connection.release();
+    }
+  }
+);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PATCH /api/orders/:id/franchise-type  — classify a bulk/franchise order
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Bulk orders placed before migration 073 kept their only marker in
+// `notes` ("Franchise Type: ..."), and a status update used to replace
+// those notes. The classification - and with it the admin price panel -
+// was then gone, with no way back from the UI. This endpoint is that way
+// back: an administrator marks the order, the marker is stored in its own
+// column, and the audit log records who did it.
+router.patch(
+  "/:id/franchise-type",
+  authenticate,
+  authorise("admin"),
+  validate(OrderFranchiseTypeSchema),
+  async (req: Request, res: Response): Promise<void> => {
+    const log = createLogger(req);
+    const orderId = String(req.params.id);
+    const franchiseType =
+      req.body.franchise_type === null ? null : String(req.body.franchise_type).trim();
+    const connection = await pool.getConnection();
+
+    try {
+      await connection.beginTransaction();
+
+      const [rows] = await connection.query(
+        `SELECT franchise_type, notes FROM orders
+          WHERE id = ? AND deleted_at IS NULL
+          FOR UPDATE`,
+        [orderId]
+      ) as [any[], any];
+
+      if (!rows.length) {
+        await connection.rollback();
+        res.status(404).json({ success: false, error: "Order not found" });
+        return;
+      }
+
+      // Clearing the marker would hide the negotiated-price panel while
+      // the agreed prices stayed on the lines. Refuse until there is
+      // nothing negotiated to orphan.
+      if (franchiseType === null) {
+        const [negotiated] = await connection.query(
+          `SELECT COUNT(*) AS count FROM order_items
+            WHERE order_id = ? AND override_reason IS NOT NULL`,
+          [orderId]
+        ) as [any[], any];
+        if (Number(negotiated[0]?.count ?? 0) > 0) {
+          await connection.rollback();
+          res.status(409).json({
+            success: false,
+            error: "This order still carries a negotiated price and cannot be reclassified as a retail order",
+          });
+          return;
+        }
+      }
+
+      const previous = rows[0].franchise_type ?? null;
+      // The notes marker is the historical fallback. Clear both copies
+      // together, or the cleared order still counts as a franchise order.
+      const nextNotes =
+        franchiseType === null
+          ? removeFranchiseTypeFromNotes(rows[0].notes)
+          : rows[0].notes ?? null;
+      const notesCleared = franchiseType === null && nextNotes !== (rows[0].notes ?? null);
+
+      await connection.query(
+        `UPDATE orders SET franchise_type = ?, notes = ?, updated_at = NOW() WHERE id = ?`,
+        [franchiseType, nextNotes, orderId]
+      );
+
+      await connection.query(
+        `INSERT INTO audit_log (table_name, record_id, order_id, actor, action, old_values, new_values)
+         VALUES ('orders', ?, ?, ?, 'ORDER_FRANCHISE_TYPE_UPDATED', ?, ?)`,
+        [
+          orderId,
+          orderId,
+          (req as any).user?.id ?? "system",
+          JSON.stringify({ franchise_type: previous }),
+          JSON.stringify({
+            franchise_type: franchiseType,
+            ...(notesCleared ? { notes: nextNotes } : {}),
+          }),
+        ]
+      );
+
+      await connection.commit();
+      log.info("Order franchise classification updated", { orderId, franchiseType });
+      res.json({ success: true, data: { id: orderId, franchise_type: franchiseType } });
+    } catch (err) {
+      await connection.rollback();
+      log.error("Failed to update order franchise classification", err);
       res.status(500).json({ success: false, error: "Internal server error" });
     } finally {
       connection.release();

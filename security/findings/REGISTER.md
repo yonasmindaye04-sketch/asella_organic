@@ -126,7 +126,8 @@ credentials that are in the git history and then rewrite it).
 | ASE-2026-027 | Low | Access tokens carry no `iss` or `aud` claim, so a token from another environment is accepted | PR #15 - 2026-11-30 | PR #15 - `backend/tests/integration/token-audience.test.ts` (6 cases) |
 | ASE-2026-028 | Low | Unknown routes fall back to the SPA shell with a 200, so scanners and clients cannot distinguish a missing route from a page | PR #15 - 2026-11-30 | PR #15 - `backend/tests/unit/spa-routes.test.ts` (6 cases), `backend/tests/integration/spa-fallback.test.ts` (4 cases) |
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | PR #16 - 2026-11-30 | PR #16 - `backend/tests/integration/order-tracking-token.test.ts` (10 cases), `frontend/tests/utils/tracking.test.ts` (6 cases) |
-| ASE-2026-029 | Low | Bulk/franchise orders had no audited way to record a negotiated line price, so the only way to change one was to edit the catalogue or accept a client-supplied price | 2026-12-04 - `backend/db/sql/072_order_line_price_override.sql` | `backend/tests/integration/order-item-price-override.test.ts` (12 cases), `frontend/tests/components/OrderTracking.test.tsx` (17 cases), `frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases) |
+| ASE-2026-029 | Low | Bulk/franchise orders had no audited way to record a negotiated line price, so the only way to change one was to edit the catalogue or accept a client-supplied price | 2026-12-04 - `backend/db/sql/072_order_line_price_override.sql` | `backend/tests/integration/order-item-price-override.test.ts` (27 cases), `frontend/tests/components/OrderTracking.test.tsx` (25 cases), `frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases), `frontend/tests/components/OrderForm.test.tsx` (2 cases) |
+| ASE-2026-031 | Medium | Bulk/franchise identity lived only in `orders.notes`, so the first status update erased it; the order then lost its negotiated-price panel and could never be repriced | 2026-12-04 - `backend/db/sql/073_order_franchise_type.sql` | `backend/tests/integration/order-item-price-override.test.ts` (27 cases), `backend/tests/unit/order-routing.test.ts` (36 cases), `frontend/tests/components/OrderTracking.test.tsx` (25 cases), `frontend/tests/components/OrderForm.test.tsx` (2 cases) |
 
 ---
 
@@ -887,8 +888,76 @@ therefore show their charged price as the catalogue price, which is the
 honest reading: nothing was negotiated on them.
 
 **Regression test:** `backend/tests/integration/order-item-price-override.test.ts`
-(11 cases), `frontend/tests/components/OrderTracking.test.tsx` (7 cases),
-`frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases).
+(27 cases), `frontend/tests/components/OrderTracking.test.tsx` (25 cases),
+`frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases),
+`frontend/tests/components/OrderForm.test.tsx` (2 cases).
+
+---
+
+### ASE-2026-031 — A bulk order forgot it was a bulk order on its first status change
+
+**Severity:** Medium · **Status:** Fixed
+
+**Fixed in:** 2026-12-04, with migration
+`backend/db/sql/073_order_franchise_type.sql`.
+
+A bulk order was a bulk order only because its `notes` contained a line like
+`Franchise Type: Distributor`. The application never wrote
+`orders.franchise_type`, and `PATCH /api/orders/:id/status` updated the
+order with `notes = IFNULL(?, notes)` — the new status note replaced the
+whole column. A status note is always non-null, so on the first move the
+marker was erased. From then on `isFranchiseOrder()` was false: the admin
+drawer hid the negotiated-price panel and
+`PATCH /api/orders/:id/items/prices` answered 403 "Negotiated prices are
+available only on bulk or franchise orders". The price the partner had agreed
+could no longer be recorded, and nothing said why.
+
+Reported on `ORD-20261130-C4C224648A5ED989` (Kerbe Powder 100 g at 800 ETB,
+Cinnamon 100 g at 600 ETB); its notes were down to
+`[Status → In Transit by yonas.asella]`. Of 1308 orders, 0 had
+`franchise_type` populated and 8 still carried the notes marker.
+
+**Fix.**
+
+- `franchise_type` is now written when an order is created. Both order forms
+  send it, `POST /api/orders` falls back to the legacy notes marker for older
+  clients, and migration 073 copies the marker out of notes for existing rows.
+  Pricing, routing and the drawer all read `isBulkOrFranchiseOrder()`, which
+  trusts the column first and keeps accepting the historical shapes.
+- A status update appends its note (`appendOrderNote()`) instead of replacing
+  the column, so customer instructions and every earlier note survive.
+- `PATCH /api/orders/:id/franchise-type` lets an administrator repair an order
+  whose marker was already lost, and clear a mistaken classification. Admin
+  only, audited as `ORDER_FRANCHISE_TYPE_UPDATED`, and refused with 409 while
+  the order still carries a negotiated price (clearing the marker would hide
+  the panel and orphan the agreed prices). Clearing also removes the legacy
+  `Franchise Type:` line from notes; otherwise the fallback path would
+  immediately re-classify the order and the 403 gate would stay open.
+- The legacy parser stays on the marker's own line: an empty marker
+  ("Franchise Type:" with nothing after it) is not a classification and no
+  longer borrows the next note line as the type.
+- Zero and blank negotiated prices are refused at both ends. A blank field
+  used to be coerced to `0` by `Number('')`, and the schema accepted `0`, so
+  clearing the box and saving made the line free. This is a latent defect the
+  investigation exposed, not the cause of the missing panel.
+
+**Rollout.** Migration 073 backfills the 8 orders that still had the marker.
+Orders whose notes were already overwritten cannot be reconstructed from
+data — the reported order among them — and are repaired once from the drawer
+("Bulk or franchise order? Enable negotiated prices").
+
+**Regression test:** `backend/tests/integration/order-item-price-override.test.ts`
+(27 cases: the marker survives status updates, a status change with no note
+leaves the notes untouched, clearing strips the notes line and re-locks
+pricing, blank/unknown classifications are refused, reclassification is
+audited, and the reclassified order can be repriced),
+`backend/tests/unit/order-routing.test.ts` (36 cases, including note parsing
+and the empty-marker case), `frontend/tests/components/OrderTracking.test.tsx`
+(25 cases: panel from the column, classify and reprice, server refusal,
+paid/delivered locks), `frontend/tests/components/BulkOrdersPage.test.tsx`
+(6 cases: the form sends the column) and
+`frontend/tests/components/OrderForm.test.tsx` (2 cases: storefront franchise
+orders send it, retail orders do not).
 
 ---
 

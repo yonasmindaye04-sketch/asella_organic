@@ -129,7 +129,13 @@ const NegotiatedPriceSchema = z.object({
     .optional(),
   name:         z.string().trim().min(1, "Item name is required"),
   package_size: z.string().trim().min(1, "Package size is required"),
-  price:        z.coerce.number().nonnegative().max(9999999),
+  // A negotiated price is a discount, not a giveaway. Zero used to be
+  // accepted, and an emptied price field arrives as 0, so leaving the
+  // box blank could silently make the line free. Refuse it outright.
+  price:        z.coerce
+    .number()
+    .positive("A negotiated price must be greater than 0")
+    .max(9999999),
   reason:       z.string().trim().min(3, "A reason is required").max(255),
 });
 
@@ -153,6 +159,9 @@ export const CreateOrderSchema = z.object({
     (val) => (typeof val === "string" ? val.trim().toLowerCase() : val),
     z.enum(["delivery", "pickup", "walk-in"])
   ),
+  // Bulk/franchise identity, stored on the order row. Before migration
+  // 073 the only copy lived in notes, and a status update replaced them.
+  franchise_type: z.string().trim().max(100).optional(),
   gender:        z.enum(["male", "female", "other"]).optional(),
   age_group:     z
     .enum(["under-18", "18-24", "25-34", "35-44", "45-54", "55+"])
@@ -256,12 +265,34 @@ export const OrderItemPriceOverrideSchema = z.object({
     .array(
       z.object({
         item_id: OrderItemIdSchema,
-        price: z.coerce.number().nonnegative().max(9999999),
+        // See NegotiatedPriceSchema: an empty field must not become a
+        // free line.
+        price: z.coerce
+          .number()
+          .positive("A negotiated price must be greater than 0")
+          .max(9999999),
         reason: z.string().trim().min(3, "A reason is required").max(255),
       })
     )
     .min(1, "At least one price is required")
     .max(50),
+});
+
+/**
+ * Classify an existing order as bulk/franchise (or clear the marker).
+ *
+ * Bulk orders placed before migration 073 lost their "Franchise Type:"
+ * notes line when a status update replaced the notes. This is the
+ * audited way for an administrator to restore the classification - and
+ * with it the negotiated-price panel - without touching the database.
+ */
+export const OrderFranchiseTypeSchema = z.object({
+  franchise_type: z
+    .string()
+    .trim()
+    .min(1, "A franchise type is required")
+    .max(100)
+    .nullable(),
 });
 
 // ─── Products ─────────────────────────────────────────────────────────────

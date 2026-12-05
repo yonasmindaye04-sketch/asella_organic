@@ -15,6 +15,8 @@ import {
   classifyOrderDestination,
   isAbroadCity,
   isAddisAbabaCity,
+  franchiseTypeFromNotes,
+  isBulkOrFranchiseOrder,
   isFranchiseOrder,
   isRegionalCity,
   normalizeCityName,
@@ -84,6 +86,62 @@ describe("isAbroadCity", () => {
   it("rejects the domestic regions", () => {
     expect(isAbroadCity("Addis Ababa")).toBe(false);
     expect(isAbroadCity("Other Regions")).toBe(false);
+  });
+});
+
+describe("franchiseTypeFromNotes", () => {
+  it("reads the value from the legacy line", () => {
+    expect(
+      franchiseTypeFromNotes("Franchise Type: Distributor\nCall after 5pm")
+    ).toBe("Distributor");
+  });
+
+  it("is case-insensitive and trims the value", () => {
+    expect(franchiseTypeFromNotes("franchise type:   Pharmacy  ")).toBe("Pharmacy");
+  });
+
+  it("returns null when the marker has no value", () => {
+    expect(franchiseTypeFromNotes("Franchise Type:\nDeliver later")).toBeNull();
+    expect(franchiseTypeFromNotes("Franchise Type:   ")).toBeNull();
+    expect(franchiseTypeFromNotes(undefined)).toBeNull();
+  });
+});
+
+describe("isBulkOrFranchiseOrder", () => {
+  it("trusts the stored franchise_type even when the notes are gone", () => {
+    expect(
+      isBulkOrFranchiseOrder({
+        franchise_type: "Distributor",
+        notes: "[Status → In Transit by staff]",
+      })
+    ).toBe(true);
+  });
+
+  it("keeps accepting the historical markers", () => {
+    expect(isBulkOrFranchiseOrder({ notes: "Franchise Type: Pharmacy" })).toBe(true);
+    expect(isBulkOrFranchiseOrder({ source: "Franchise_DB" })).toBe(true);
+    expect(isBulkOrFranchiseOrder({ order_type: "bulk" })).toBe(true);
+  });
+
+  it("still refuses a retail order", () => {
+    expect(
+      isBulkOrFranchiseOrder({
+        source: "website",
+        order_type: "pickup",
+        franchise_type: null,
+        notes: "ordinary retail order",
+      })
+    ).toBe(false);
+  });
+
+  it("routes an order classified after creation to the admin", () => {
+    expect(
+      classifyOrderDestination({
+        city: "Addis Ababa",
+        order_type: "delivery",
+        franchise_type: "Retail Store",
+      })
+    ).toEqual({ kind: "admin_franchise" });
   });
 });
 

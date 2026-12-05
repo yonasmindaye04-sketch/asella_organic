@@ -35,6 +35,11 @@ let managerToken: string;
 let orderId: string;
 let itemId: string;
 const createdOrderIds: string[] = [];
+// Reused by the repair-path cases below. Each fresh POST /api/orders spends
+// one of the ten requests orderRateLimit allows per five minutes, and this
+// file already uses the whole budget.
+let statusBulkOrderId = "";
+let legacyBulkOrderId = "";
 
 function adminCredential(): string {
   return ["asella", "override", "admin", "fixture"].join("-");
@@ -118,8 +123,8 @@ afterAll(async () => {
   await pool.query(`DELETE FROM order_items WHERE order_id = ?`, [orderId]).catch(() => {});
   await pool.query(`DELETE FROM orders WHERE id = ?`, [orderId]).catch(() => {});
   await pool.query(
-    `DELETE FROM customers WHERE phone IN (?, ?, ?, ?, ?, ?)`,
-    [CUSTOMER_PHONE, "+251900000089", "+251900000087", "+251900000086", "+251900000085", "+251900000084"]
+    `DELETE FROM customers WHERE phone IN (?, ?, ?, ?, ?, ?, ?)`,
+    [CUSTOMER_PHONE, "+251900000089", "+251900000087", "+251900000086", "+251900000085", "+251900000084", "+251900000083"]
   ).catch(() => {});
   await pool.query(`DELETE FROM products WHERE id = ?`, [productId]).catch(() => {});
   await pool.query(`DELETE FROM staff_users WHERE username IN ('sec_override_admin','sec_override_manager')`).catch(() => {});
@@ -367,6 +372,11 @@ describe("administrator negotiated prices at order creation (ASE-2026-029)", () 
     // Two lines, one product. Each negotiated price has to land on its
     // own line; otherwise both prices land on the first line and the
     // second line keeps the catalogue price.
+    //
+    // The order is classified by the column alone (the notes carry no
+    // marker). That also proves the creation-time gate reads the column:
+    // a schema refusal for price 0 would be rejected before the route ran
+    // and would not prove it.
     const res = await request(app)
       .post("/api/orders")
       .set("Authorization", `Bearer ${adminToken}`)
@@ -377,7 +387,8 @@ describe("administrator negotiated prices at order creation (ASE-2026-029)", () 
         location: "Bole",
         source: "other",
         order_type: "pickup",
-        notes: "Franchise Type: Retail Store",
+        franchise_type: "Retail Store",
+        notes: "no legacy marker here",
         items: [{
           product_id: productId,
           name: productName,
@@ -418,6 +429,11 @@ describe("administrator negotiated prices at order creation (ASE-2026-029)", () 
     expect(items[0].override_reason).toBe("First line discount");
     expect(Number(items[1].unit_price)).toBe(700);
     expect(items[1].override_reason).toBe("Second line discount");
+
+    const [orders] = await pool.query(
+      `SELECT franchise_type FROM orders WHERE id = ?`, [res.body.data.id]
+    ) as [any[], any];
+    expect(orders[0].franchise_type).toBe("Retail Store");
   });
 
   it("refuses the same field from a manager", async () => {
@@ -484,3 +500,348 @@ describe("administrator negotiated prices at order creation (ASE-2026-029)", () 
     expect(res.body.error).toMatch(/administrators only/i);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The bulk/franchise marker must outlive a status change (migration 073)
+//
+// A bulk order used to be identified only by "Franchise Type: X" in the
+// notes. PATCH /:id/status replaced the whole notes column, so the first
+// time the order moved it became a retail order: the admin price panel
+// vanished and PATCH /:id/items/prices answered 403 forever.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("franchise classification survives status changes", () => {
+  const STATUS_PROBE_PHONE = "+251900000083";
+  let bulkOrderId = "";
+  let bulkItemId = "";
+
+  function orderPayload(overrides: Record<string, unknown> = {}) {
+    return {
+      customer_name: "Status Probe",
+      phone: STATUS_PROBE_PHONE,
+      city: "Addis Ababa",
+      location: "Bole",
+      source: "other",
+      order_type: "pickup",
+      notes: "Call before delivery",
+      items: [{
+        product_id: productId,
+        name: productName,
+        package_size: PRODUCT_SIZE,
+        quantity: 1,
+      }],
+      ...overrides,
+    };
+  }
+
+  beforeAll(async () => {
+    const created = await request(app)
+      .post("/api/orders")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send(orderPayload({ franchise_type: "Distributor" }));
+    expect(created.status).toBe(201);
+    bulkOrderId = created.body.data.id;
+    statusBulkOrderId = bulkOrderId;
+    createdOrderIds.push(bulkOrderId);
+
+    const [rows] = await pool.query(
+      `SELECT id FROM order_items WHERE order_id = ?`, [bulkOrderId]
+    ) as [any[], any];
+    bulkItemId = rows[0].id;
+  });
+
+  it("stores the franchise type on the order, not only in the notes", async () => {
+    const [rows] = await pool.query(
+      `SELECT franchise_type, notes FROM orders WHERE id = ?`, [bulkOrderId]
+    ) as [any[], any];
+    expect(rows[0].franchise_type).toBe("Distributor");
+    expect(rows[0].notes).toBe("Call before delivery");
+  });
+
+  it("appends a status note instead of replacing the notes", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${bulkOrderId}/status`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ status: "Processing", note: "[Status → Processing by test]" });
+
+    expect(res.status).toBe(200);
+
+    const [rows] = await pool.query(
+      `SELECT notes, franchise_type FROM orders WHERE id = ?`, [bulkOrderId]
+    ) as [any[], any];
+    expect(rows[0].notes).toContain("Call before delivery");
+    expect(rows[0].notes).toContain("[Status → Processing by test]");
+    expect(rows[0].franchise_type).toBe("Distributor");
+  });
+
+  it("still accepts a negotiated price after the status changed", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${bulkOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        items: [{
+          item_id: bulkItemId,
+          price: 700,
+          reason: "Volume discount agreed after confirmation",
+        }],
+      });
+
+    expect(res.status).toBe(200);
+    expect(Number(res.body.data.total)).toBe(700);
+  });
+
+  it("refuses a zero negotiated price", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${bulkOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ items: [{ item_id: bulkItemId, price: 0, reason: "must not become free" }] });
+
+    expect(res.status).toBe(422);
+  });
+
+  it("refuses a zero price at creation", async () => {
+    const res = await request(app)
+      .post("/api/orders")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send(orderPayload({
+        franchise_type: "Distributor",
+        negotiated_prices: [{
+          product_id: productId,
+          name: productName,
+          package_size: PRODUCT_SIZE,
+          price: 0,
+          reason: "must not become free",
+        }],
+      }));
+
+    expect(res.status).toBe(422);
+  });
+
+  it("backfills the marker from notes for a client that only sends the legacy field", async () => {
+    const res = await request(app)
+      .post("/api/orders")
+      .send(orderPayload({
+        notes: "Franchise Type: Pharmacy\nDeliver to the back door",
+      }));
+
+    expect(res.status).toBe(201);
+    createdOrderIds.push(res.body.data.id);
+    legacyBulkOrderId = res.body.data.id;
+
+    const [rows] = await pool.query(
+      `SELECT franchise_type, notes FROM orders WHERE id = ?`, [res.body.data.id]
+    ) as [any[], any];
+    expect(rows[0].franchise_type).toBe("Pharmacy");
+    expect(rows[0].notes).toContain("Deliver to the back door");
+  });
+
+  it("lets an administrator classify an existing retail order, then reprice it", async () => {
+    const retail = await request(app)
+      .post("/api/orders")
+      .send(orderPayload({ notes: "ordinary retail order" }));
+    expect(retail.status).toBe(201);
+    const retailOrderId = retail.body.data.id;
+    createdOrderIds.push(retailOrderId);
+
+    const [items] = await pool.query(
+      `SELECT id FROM order_items WHERE order_id = ?`, [retailOrderId]
+    ) as [any[], any];
+    const retailItemId = items[0].id;
+
+    const before = await request(app)
+      .patch(`/api/orders/${retailOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ items: [{ item_id: retailItemId, price: 700, reason: "not a bulk order yet" }] });
+    expect(before.status).toBe(403);
+
+    const classify = await request(app)
+      .patch(`/api/orders/${retailOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: "Retail Store" });
+    expect(classify.status).toBe(200);
+
+    const [rows] = await pool.query(
+      `SELECT franchise_type FROM orders WHERE id = ?`, [retailOrderId]
+    ) as [any[], any];
+    expect(rows[0].franchise_type).toBe("Retail Store");
+
+    const [audit] = await pool.query(
+      `SELECT old_values, new_values, actor
+         FROM audit_log
+        WHERE order_id = ? AND action = 'ORDER_FRANCHISE_TYPE_UPDATED'
+        ORDER BY created_at DESC LIMIT 1`,
+      [retailOrderId]
+    ) as [any[], any];
+    expect(audit).toHaveLength(1);
+    const newValues = typeof audit[0].new_values === "string"
+      ? JSON.parse(audit[0].new_values)
+      : audit[0].new_values;
+    expect(newValues.franchise_type).toBe("Retail Store");
+    expect(audit[0].actor).toBeTruthy();
+
+    const after = await request(app)
+      .patch(`/api/orders/${retailOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ items: [{ item_id: retailItemId, price: 700, reason: "now a bulk order" }] });
+    expect(after.status).toBe(200);
+  });
+
+  it("refuses the classification from a manager", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${bulkOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ franchise_type: "Pharmacy" });
+
+    expect(res.status).toBe(403);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Repair paths: status updates without a note, clearing, reclassifying
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// These cases reuse orders created above rather than creating their own.
+// POST /api/orders is capped at ten requests per five minutes per address
+// (orderRateLimit), and this file spends the whole budget on the cases that
+// genuinely need a fresh order.
+
+describe("franchise classification — repair paths", () => {
+  it("keeps the notes when a status change carries no note", async () => {
+    const [before] = await pool.query(
+      `SELECT notes FROM orders WHERE id = ?`, [statusBulkOrderId]
+    ) as [any[], any];
+
+    const res = await request(app)
+      .patch(`/api/orders/${statusBulkOrderId}/status`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ status: "Packed" });
+
+    expect(res.status).toBe(200);
+
+    const [after] = await pool.query(
+      `SELECT notes, franchise_type, status FROM orders WHERE id = ?`,
+      [statusBulkOrderId]
+    ) as [any[], any];
+    expect(after[0].notes).toBe(before[0].notes);
+    expect(after[0].franchise_type).toBe("Distributor");
+    expect(after[0].status).toBe("Packed");
+  });
+
+  it("refuses to clear the marker while a negotiated price exists", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${statusBulkOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: null });
+
+    expect(res.status).toBe(409);
+
+    const [rows] = await pool.query(
+      `SELECT franchise_type FROM orders WHERE id = ?`, [statusBulkOrderId]
+    ) as [any[], any];
+    expect(rows[0].franchise_type).toBe("Distributor");
+  });
+
+  it("rejects a blank classification", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${legacyBulkOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: "   " });
+
+    expect(res.status).toBe(422);
+  });
+
+  it("returns 404 for an order that does not exist", async () => {
+    const res = await request(app)
+      .patch("/api/orders/ORD-19700101-DOESNOTEXIST/franchise-type")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: "Pharmacy" });
+
+    expect(res.status).toBe(404);
+  });
+
+  it("clears an unrepriced marker, removes the notes line and re-locks pricing", async () => {
+    const clear = await request(app)
+      .patch(`/api/orders/${legacyBulkOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: null });
+
+    expect(clear.status).toBe(200);
+    expect(clear.body.data.franchise_type).toBeNull();
+
+    const [orders] = await pool.query(
+      `SELECT franchise_type, notes FROM orders WHERE id = ?`, [legacyBulkOrderId]
+    ) as [any[], any];
+    expect(orders[0].franchise_type).toBeNull();
+    // The legacy marker line is gone; the rest of the note survives, so a
+    // cleared order cannot be resurrected by the fallback path.
+    expect(orders[0].notes).toBe("Deliver to the back door");
+
+    const [lines] = await pool.query(
+      `SELECT id FROM order_items WHERE order_id = ?`, [legacyBulkOrderId]
+    ) as [any[], any];
+
+    const repricing = await request(app)
+      .patch(`/api/orders/${legacyBulkOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        items: [{
+          item_id: lines[0].id,
+          price: 700,
+          reason: "should not be allowed after clearing",
+        }],
+      });
+
+    expect(repricing.status).toBe(403);
+    expect(repricing.body.error).toMatch(/bulk or franchise/i);
+  });
+
+  it("reclassifies a cleared order and audits both values", async () => {
+    const res = await request(app)
+      .patch(`/api/orders/${legacyBulkOrderId}/franchise-type`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ franchise_type: "Distributor" });
+
+    expect(res.status).toBe(200);
+
+    const [audit] = await pool.query(
+      `SELECT old_values, new_values FROM audit_log
+        WHERE order_id = ? AND action = 'ORDER_FRANCHISE_TYPE_UPDATED'
+        ORDER BY id DESC LIMIT 2`,
+      [legacyBulkOrderId]
+    ) as [any[], any];
+    expect(audit).toHaveLength(2);
+
+    const parse = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
+    expect(parse(audit[0].new_values).franchise_type).toBe("Distributor");
+    expect(parse(audit[0].old_values).franchise_type).toBeNull();
+    expect(parse(audit[1].new_values).franchise_type).toBeNull();
+    expect(parse(audit[1].new_values).notes).toBe("Deliver to the back door");
+  });
+
+  it("reprices the reclassified order", async () => {
+    const [lines] = await pool.query(
+      `SELECT id FROM order_items WHERE order_id = ?`, [legacyBulkOrderId]
+    ) as [any[], any];
+
+    const res = await request(app)
+      .patch(`/api/orders/${legacyBulkOrderId}/items/prices`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        items: [{
+          item_id: lines[0].id,
+          price: 650,
+          reason: "Franchise rate confirmed after classification",
+        }],
+      });
+
+    expect(res.status).toBe(200);
+    expect(Number(res.body.data.total)).toBe(650);
+
+    const [rows] = await pool.query(
+      `SELECT unit_price FROM order_items WHERE order_id = ?`, [legacyBulkOrderId]
+    ) as [any[], any];
+    expect(Number(rows[0].unit_price)).toBe(650);
+  });
+});
+
+

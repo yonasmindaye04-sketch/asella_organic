@@ -181,6 +181,9 @@ const OrderForm: React.FC = () => {
         order_type: formData.order_type,
         referral_code: formData.referral_code || undefined,
         notes: finalNotes || undefined,
+        // Keep the franchise identity on the order itself; the notes
+        // marker above is for compatibility with older readers.
+        ...(orderFormMode === 'franchise' ? { franchise_type: formData.franchiseType } : {}),
         items: orderItems.map(({ product_id, name, package_size, quantity }) => ({
           product_id, name, package_size, quantity,
         }))
@@ -310,7 +313,7 @@ const OrderForm: React.FC = () => {
             {orderFormMode === 'franchise' ? (
               <div className="col-span-1 md:col-span-1">
                 <label className="block text-xs font-mono font-bold text-obsidian dark:text-white uppercase tracking-widest mb-1.5 ml-1">{t('orderForm.franchiseType')}</label>
-                <select value={formData.franchiseType} onChange={e => setFormData({...formData, franchiseType: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-base text-obsidian dark:text-white">
+                <select aria-label={t('orderForm.franchiseType')} value={formData.franchiseType} onChange={e => setFormData({...formData, franchiseType: e.target.value})} className="w-full px-4 py-3 rounded-xl bg-white dark:bg-obsidian border border-border focus:outline-none focus:border-highland-gold focus:ring-1 focus:ring-highland-gold transition-all text-base text-obsidian dark:text-white">
                   <option>Cosmetics Store</option>
                   <option>Pharmacy</option>
                   <option>Retail Store</option>
@@ -422,7 +425,7 @@ const OrderForm: React.FC = () => {
                       </div>
                       <div className="col-span-12 md:col-span-3">
                         <label className="block text-xs font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">{t('orderForm.itemLabel')} <span className="text-red-500">*</span></label>
-                        <select required value={item.name} onChange={e => updateItem(index, 'name', e.target.value)} className="w-full px-3 py-2.5 rounded-lg bg-white dark:bg-obsidian border border-obsidian/20 dark:border-white/20 focus:border-highland-gold focus:ring-1 focus:ring-highland-gold/30 text-sm outline-none text-obsidian dark:text-white transition-all">
+                        <select required aria-label={t('orderForm.itemLabel')} value={item.name} onChange={e => updateItem(index, 'name', e.target.value)} className="w-full px-3 py-2.5 rounded-lg bg-white dark:bg-obsidian border border-obsidian/20 dark:border-white/20 focus:border-highland-gold focus:ring-1 focus:ring-highland-gold/30 text-sm outline-none text-obsidian dark:text-white transition-all">
                           <option value="">{t('orderForm.itemPlaceholder')}</option>
                           {Array.from(new Set(products.map(p => p.name))).map(name => (
                             <option key={name} value={name}>{name}</option>
@@ -431,7 +434,7 @@ const OrderForm: React.FC = () => {
                       </div>
                       <div className="col-span-12 md:col-span-2">
                         <label className="block text-xs font-mono font-bold text-obsidian/70 dark:text-white/70 uppercase tracking-widest mb-1">{t('orderForm.packageSize')} <span className="text-red-500">*</span></label>
-                        <select required value={item.packageSize} onChange={e => updateItem(index, 'packageSize', e.target.value)} className="w-full px-3 py-2.5 rounded-lg bg-white dark:bg-obsidian border border-obsidian/20 dark:border-white/20 focus:border-highland-gold focus:ring-1 focus:ring-highland-gold/30 text-sm outline-none text-obsidian dark:text-white transition-all">
+                        <select required aria-label={t('orderForm.packageSize')} value={item.packageSize} onChange={e => updateItem(index, 'packageSize', e.target.value)} className="w-full px-3 py-2.5 rounded-lg bg-white dark:bg-obsidian border border-obsidian/20 dark:border-white/20 focus:border-highland-gold focus:ring-1 focus:ring-highland-gold/30 text-sm outline-none text-obsidian dark:text-white transition-all">
                           <option value="">{t('orderForm.select')}...</option>
                           {availableSizes.length > 0 ? (
                             availableSizes.map(size => (
