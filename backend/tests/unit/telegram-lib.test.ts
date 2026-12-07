@@ -77,6 +77,9 @@ import {
   storePendingVendorMessage,
   sendVendorPO,
   sendMorningBriefing,
+  buildMorningBriefingMessage,
+  addisNow,
+  previousDay,
   enforceStringValue,
   escapeMarkdown,
   escapeCodeSpan,
@@ -543,6 +546,66 @@ describe("sendVendorPO", () => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Morning briefing
+//
+// Every figure is a business-day figure. Ethiopia runs on UTC+3 with no
+// daylight saving, so a "yesterday" taken from the server clock in UTC ends
+// three hours before the Addis day does — the bug this suite pins down: the
+// briefing at 08:00 Addis (05:00 UTC) used to report a window that stopped at
+// 03:00 Addis and counted Issue and Returned orders as sales.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("addisNow / previousDay", () => {
+  it("reads the Addis calendar day, not the UTC one", () => {
+    // 22:30 UTC on 4 Dec is already 01:30 on 5 Dec in Addis Ababa.
+    expect(addisNow(new Date("2026-12-04T22:30:00Z"))).toEqual({ date: "2026-12-05", hour: 1 });
+    // 04:59 UTC on 5 Dec is 07:59 in Addis — still the same day.
+    expect(addisNow(new Date("2026-12-05T04:59:00Z"))).toEqual({ date: "2026-12-05", hour: 7 });
+  });
+
+  it("steps back one day, across month and year boundaries", () => {
+    expect(previousDay("2026-12-05")).toBe("2026-12-04");
+    expect(previousDay("2026-12-01")).toBe("2026-11-30");
+    expect(previousDay("2027-01-01")).toBe("2026-12-31");
+    expect(previousDay("2028-03-01")).toBe("2028-02-29");
+  });
+});
+
+describe("buildMorningBriefingMessage", () => {
+  const base = {
+    orders: 6, revenue: 600, delivered: 4, open: 2,
+    nightOrders: 0, nightRevenue: 0, pending: 2, problems: 164,
+  };
+
+  it("names the day it covers, the split, and the open backlog", () => {
+    const text = buildMorningBriefingMessage("2026-12-04", base);
+
+    expect(text).toContain("04 Dec 2026");
+    expect(text).toContain("Sales: *6* orders · *ETB 600*");
+    expect(text).toContain("Delivered: *4* · Open: *2*");
+    expect(text).toContain("Open now: *2*");
+    expect(text).toContain("Cancelled / issue: *164*");
+    // Nothing extra to report: the line would only add noise.
+    expect(text).not.toContain("Late additions");
+  });
+
+  it("rounds money to whole birr and never shows a raw float", () => {
+    const text = buildMorningBriefingMessage("2026-12-04", { ...base, revenue: 325802.4 });
+    expect(text).toContain("ETB 325,802");
+    expect(text).not.toContain("325802");
+  });
+
+  it("mentions orders entered after the 08:00 run without double counting", () => {
+    const text = buildMorningBriefingMessage("2026-12-04", {
+      ...base, nightOrders: 1, nightRevenue: 700,
+    });
+    expect(text).toContain("Late additions: *+1* (ETB 700)");
+    // The total still covers the whole day, so the split must stay consistent.
+    expect(text).toContain("Sales: *6* orders");
+  });
+});
+
 describe("sendMorningBriefing", () => {
   it("skips when admin chat id is not set", async () => {
     process.env.TELEGRAM_ADMIN_CHAT_ID = "";
@@ -551,26 +614,77 @@ describe("sendMorningBriefing", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("sends a briefing with yesterday stats and pending count", async () => {
+  it("counts yesterday in Addis days and near-zeroes only real sales", async () => {
     process.env.TELEGRAM_ADMIN_CHAT_ID = "111";
-    
-    const mockQuery = jest.spyOn(pool, "query").mockImplementation(async (sql: any) => {
-      if (typeof sql === 'string') {
-        if (sql.includes("INSERT INTO briefing_claims")) return [{}];
-        if (sql.includes("status = 'Pending'")) return [[{ total: 5 }]];
-        if (sql.includes("created_at >= ? AND created_at < ?")) return [[{ total: 10, revenue: 5000 }]];
+    const seen: string[] = [];
+
+    const mockQuery = jest.spyOn(pool, "query").mockImplementation(async (sql: any, params: any) => {
+      if (typeof sql === "string") {
+        seen.push(sql);
+        if (sql.includes("INSERT IGNORE INTO webhook_events")) return [{ affectedRows: 1 }] as any;
+        if (sql.includes("AS orders")) return [[{ orders: 6, revenue: 600, delivered: 4 }]] as any;
+        if (sql.includes("AS count")) return [[{ count: 2 }]] as any;
       }
-      return [[]];
+      return [[]] as any;
     });
 
-    await sendMorningBriefing();
+    await sendMorningBriefing({ slot: "early" });
     mockQuery.mockRestore();
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.chat_id).toBe("111");
     expect(body.text).toContain("*Morning Briefing");
-    expect(body.text).toContain("Yesterday (");
-    expect(body.text).toContain("Pending now:");
+    expect(body.text).toMatch(/\d{2} \w{3} \d{4}/);
+    expect(body.text).toContain("Open now:");
     expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe("pending_orders");
+
+    // Sales are counted on the Addis calendar day (+03:00), never on the UTC
+    // one — and from the stored UTC value, so the session time zone cannot
+    // shift the window.
+    const salesSql = seen.find((s) => s.includes("AS orders")) ?? "";
+    expect(salesSql).toContain("DATE(DATE_ADD(o.created_at, INTERVAL 3 HOUR))");
+    // A bare DATE(created_at) would read the value in whatever time zone the
+    // MySQL session happens to use.
+    expect(salesSql).not.toMatch(/DATE\(created_at\)|DATE\(o\.created_at\)/);
+    // Cancelled, returned and issue orders are not sales.
+    expect(salesSql).toContain("'Issue'");
+    expect(salesSql).toContain("'Returned'");
+
+    // The open backlog covers every live status, not just Pending.
+    const openSql = seen.find((s) => s.includes("AS count")) ?? "";
+    expect(openSql).toContain("'In Transit'");
+    expect(openSql).not.toContain("status = 'Pending'");
+
+    // Everything ignores soft-deleted orders.
+    expect(seen.filter((s) => s.includes("FROM orders")).every((s) => s.includes("o.deleted_at IS NULL"))).toBe(true);
+  });
+
+  it("sends each slot once and lets a new day through", async () => {
+    const mockQuery = jest.spyOn(pool, "query");
+
+    mockQuery.mockImplementation(async (sql: any) => {
+      if (typeof sql === "string" && sql.includes("INSERT IGNORE INTO webhook_events")) {
+        return [{ affectedRows: 1 }] as any;
+      }
+      if (typeof sql === "string" && sql.includes("AS orders")) {
+        return [[{ orders: 1, revenue: 100, delivered: 1 }]] as any;
+      }
+      return [[]] as any;
+    });
+
+    await sendMorningBriefing();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // The same slot on the same day is claimed already.
+    mockQuery.mockImplementation(async (sql: any) => {
+      if (typeof sql === "string" && sql.includes("INSERT IGNORE INTO webhook_events")) {
+        return [{ affectedRows: 0 }] as any;
+      }
+      return [[]] as any;
+    });
+    await sendMorningBriefing();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    mockQuery.mockRestore();
   });
 });

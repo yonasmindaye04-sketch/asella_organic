@@ -128,10 +128,58 @@ credentials that are in the git history and then rewrite it).
 | ASE-2026-026 | Low | Order identifiers carry exactly 32 bits of entropy, the bare minimum for an identifier that gates customer PII | PR #16 - 2026-11-30 | PR #16 - `backend/tests/integration/order-tracking-token.test.ts` (10 cases), `frontend/tests/utils/tracking.test.ts` (6 cases) |
 | ASE-2026-029 | Low | Bulk/franchise orders had no audited way to record a negotiated line price, so the only way to change one was to edit the catalogue or accept a client-supplied price | 2026-12-04 - `backend/db/sql/072_order_line_price_override.sql` | `backend/tests/integration/order-item-price-override.test.ts` (27 cases), `frontend/tests/components/OrderTracking.test.tsx` (25 cases), `frontend/tests/components/BulkOrdersPage.test.tsx` (6 cases), `frontend/tests/components/OrderForm.test.tsx` (2 cases) |
 | ASE-2026-031 | Medium | Bulk/franchise identity lived only in `orders.notes`, so the first status update erased it; the order then lost its negotiated-price panel and could never be repriced | 2026-12-04 - `backend/db/sql/073_order_franchise_type.sql` | `backend/tests/integration/order-item-price-override.test.ts` (27 cases), `backend/tests/unit/order-routing.test.ts` (36 cases), `frontend/tests/components/OrderTracking.test.tsx` (25 cases), `frontend/tests/components/OrderForm.test.tsx` (2 cases) |
+| ASE-2026-032 | Low | The staff leaderboard reported every order a person had entered and summed every total that was not Cancelled, so Pending, In Transit, Issue and Returned orders all read as revenue; the morning briefing counted them too and took "yesterday" from the UTC clock, so at 08:00 Addis it reported a day that stopped three hours early | 2026-12-07 - `backend/src/routes/staff.ts`, `backend/src/lib/telegram.ts`, `backend/src/server.ts` | `backend/tests/integration/staff-performance.test.ts` (6 cases), `backend/tests/unit/telegram-lib.test.ts` (53 cases), `frontend/tests/components/EmployeePerformance.test.tsx` (2 cases) |
 
 ---
 
 ## Detail
+
+### ASE-2026-032 — Sales figures counted orders that were never sales
+
+**Severity:** Low · **Status:** Fixed
+
+**Where:** `GET /api/staff`, `GET /api/staff/:id/performance`, `sendMorningBriefing`
+
+`orders_placed_count` counted every order a person had entered, whatever its
+status, and `revenue_generated` summed every total that was not `Cancelled`.
+A Pending order, an In Transit order, an order returned by a customer and an
+order raised as an issue were therefore all reported as revenue, and the
+drill-down could not say which part of the figure had actually been delivered.
+`recent_orders` was worse: it credited anyone who appeared in
+`order_status_history.changed_by`, so whoever cancelled an order or marked it
+as an issue saw it listed as their own work.
+
+The morning briefing had the same counting rule plus a second problem. It took
+"yesterday" from `new Date().toISOString()`, which is the UTC date, while the
+cron fires at 08:00 Addis time (05:00 UTC). Ethiopia is UTC+3 with no daylight
+saving, so the window it reported ended at 03:00 Addis — three hours before the
+business day it claimed to describe — and it printed the raw float
+`ETB 325802.4`. "Pending now" only counted `status = 'Pending'`, ignoring every
+other open status and soft-deleted orders.
+
+**Fix**
+
+- A sale is any order that was not cancelled, returned or raised as an issue.
+  It is counted once, split into delivered and still open, and the same split
+  is reported by value (`delivered_value`, `open_value`).
+- Diagnostics stay available without inflating anything: `cancelled_or_issue`
+  counts problem orders, `of_which_delivered` counts deliveries including
+  orders the person never sold, and `window_extended_days` states whether the
+  call-centre drill-down reached back two extra days.
+- `recent_orders` excludes problem orders and names `entered_by`, so an order
+  someone only touched after it went wrong is no longer read as their sale.
+- The briefing counts on the Addis calendar day (`DATE(DATE_ADD(created_at,
+  INTERVAL 3 HOUR))`, taken from the stored UTC value so the session time zone
+  cannot shift it), uses the same sale rule, lists the open backlog across all
+  live statuses and the problem count apart, and names the day it covers.
+  It is sent once per day and slot with a readable idempotency key.
+- The leaderboard leaves the delivery team out: a driver handles other people's
+  orders and never sells one.
+
+**Verified by:** `backend/tests/integration/staff-performance.test.ts` (6 cases),
+`backend/tests/unit/telegram-lib.test.ts` (53 cases, briefing text and Addis
+day boundaries included), `frontend/tests/components/EmployeePerformance.test.tsx`
+(2 cases).
 
 ### ASE-2026-001 — Client-controlled order pricing
 

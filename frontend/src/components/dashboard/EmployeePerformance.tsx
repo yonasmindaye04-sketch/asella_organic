@@ -9,11 +9,23 @@ interface Performer {
   role: string;
   placed: number;
   delivered: number;
+  /** Sales that have not reached Delivered yet (held back, in transit, …). */
+  open: number;
+  /** Value of everything they sold, delivered and still open together. */
   revenue: number;
+  /** Deliveries-only card lives elsewhere; kept for the modal's context. */
+  deliveredRevenue: number;
   color: string;
 }
 
 const COLORS = ["#059669", "#0ea5e9", "#8b5cf6", "#f59e0b", "#ec4899", "#14b8a6"];
+
+/**
+ * This card ranks sales, so the delivery team is left out: a driver handles
+ * other people's orders, never sells one. Their work is scored on the
+ * Delivery Performance card (acceptance, on-time rate) instead.
+ */
+const NOT_A_SALE_ROLE = new Set(["delivery", "driver"]);
 
 interface EmployeePerformanceProps {
   from?: string;
@@ -40,15 +52,28 @@ export default function EmployeePerformance({ from, to }: EmployeePerformancePro
 
         const perfData = activeStaff
           .filter((staff) => staff && (staff.full_name || (staff as any).username || (staff as any).name))
-          .map((staff, i) => ({
-            id: (staff as any).id || `staff-${i}`,
-            name: String(staff.full_name || (staff as any).username || (staff as any).name || "Staff Member"),
-            role: String((staff as any).role || "employee"),
-            placed: Number((staff as any).orders_placed_count || 0),
-            delivered: Number((staff as any).orders_delivered_count || 0),
-            revenue: Number((staff as any).revenue_generated || 0),
-            color: COLORS[i % COLORS.length],
-          }))
+          .filter((staff) => !NOT_A_SALE_ROLE.has(String((staff as any).role || "").toLowerCase()))
+          .map((staff, i) => {
+            const revenue = Number((staff as any).revenue_generated || 0);
+            const delivered = Number((staff as any).orders_delivered_count || 0);
+            const open = Number((staff as any).orders_open_count || 0);
+            const placed = Number((staff as any).orders_placed_count || 0);
+
+            return {
+              id: (staff as any).id || `staff-${i}`,
+              name: String(staff.full_name || (staff as any).username || (staff as any).name || "Staff Member"),
+              role: String((staff as any).role || "employee"),
+              placed,
+              delivered,
+              open,
+              revenue,
+              // Delivered and open together are the whole sale; the open part
+              // is what has not been collected as delivered revenue yet.
+              deliveredRevenue: placed > 0 ? (revenue * delivered) / placed : 0,
+              color: COLORS[i % COLORS.length],
+            };
+          })
+          .filter((p) => p.placed > 0)
           .sort((a, b) => b.revenue - a.revenue)
           .slice(0, 5);
 
@@ -75,7 +100,7 @@ export default function EmployeePerformance({ from, to }: EmployeePerformancePro
                 Staff Sales Performance
               </h3>
               <p className="text-xs text-[var(--muted)] mt-0.5">
-                Click any team member to inspect order breakdown
+                Sales per person, open orders included. Click one for the breakdown
               </p>
             </div>
             <span className="material-symbols-outlined text-[18px] text-[var(--muted)]">leaderboard</span>
@@ -127,8 +152,12 @@ export default function EmployeePerformance({ from, to }: EmployeePerformancePro
                         }}
                       />
                     </div>
-                    <div className="flex justify-end mt-1 text-[10px] text-[var(--muted)] tabular-nums">
-                      {p.placed} orders · {p.delivered} delivered
+                    <div className="flex flex-wrap justify-end gap-x-1.5 mt-1 text-[10px] text-[var(--muted)] tabular-nums">
+                      <span>{p.placed} orders</span>
+                      <span>· {p.delivered} delivered</span>
+                      {p.open > 0 && (
+                        <span className="text-[var(--pending,#f59e0b)]">· {p.open} open</span>
+                      )}
                     </div>
                   </div>
                 </div>

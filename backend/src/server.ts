@@ -67,7 +67,16 @@ async function shutdown(signal: string): Promise<void> {
 }
 
 // ── Schedule morning briefing (daily at 8:00 AM EAT) ────────────
-cron.schedule("0 8 * * *", sendMorningBriefing, {
+// The early run reports yesterday, which by 08:00 is already over in Addis
+// time. Later runs re-report the same day so anything entered after 08:00 is
+// not lost; each run has its own idempotency key, so nothing is sent twice.
+cron.schedule("0 8 * * *", () => void sendMorningBriefing({ slot: "early" }), {
+  timezone: "Africa/Addis_Ababa",
+});
+cron.schedule("0 13 * * *", () => void sendMorningBriefing({ slot: "afternoon" }), {
+  timezone: "Africa/Addis_Ababa",
+});
+cron.schedule("30 19 * * *", () => void sendMorningBriefing({ slot: "evening" }), {
   timezone: "Africa/Addis_Ababa",
 });
 

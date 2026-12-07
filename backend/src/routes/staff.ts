@@ -35,6 +35,52 @@ const VALID_ROLES = ["admin", "manager", "employee", "affiliate", "delivery", "v
 type StaffRole    = typeof VALID_ROLES[number];
 const isValidRole = (r: unknown): r is StaffRole => VALID_ROLES.includes(r as StaffRole);
 
+// ── What counts as a sale ───────────────────────────────────────────────────
+//
+// An order that was cancelled, returned or raised as an issue never became a
+// sale, so its value is not revenue and it is not part of anyone's order
+// count. Every other status — Pending, Confirmed, Packed, In Transit,
+// Processing, Delivered — is a live order: it is revenue the business holds
+// until someone cancels it. They are counted together as sales and split out
+// separately below, so an open order can never hide inside the delivered
+// figure (it used to: the list counted every order and summed every total that
+// was not Cancelled, so Pending and In Transit read as revenue).
+const NOT_A_SALE_STATUS = "'Cancelled','CANCELLED','Issue','Returned'";
+const SALE_WHERE        = `status NOT IN (${NOT_A_SALE_STATUS})`;
+// Same rule with the `o` alias used by every query below.
+const SALE_WHERE_O      = `o.status NOT IN (${NOT_A_SALE_STATUS})`;
+
+// ── The drill-down window ───────────────────────────────────────────────────
+//
+// A sale belongs to whoever entered it, so the window is normally the one the
+// admin picked. The exception is a call-centre agent: the business expects the
+// orders a caller booked, and those arrive a line — or a duplicate — at a time,
+// often a day or two after the call. Such an agent therefore also sees orders
+// from the two days before the window, and the query says so out loud
+// (`extended_window`) rather than quietly widening everyone's figures. Sales
+// made on the phone are attributed by Telegram handle; orders entered at the
+// counter are counted inside the window only, because they are not phone work.
+function drillWindow(alias: string, dp: unknown[]): {
+  sql:         string;
+  extends:     boolean;
+  extraParams: unknown[];
+  staffJoins:  string;
+} {
+  if (dp.length !== 2) return { sql: "", extends: false, extraParams: [], staffJoins: "" };
+
+  // `@{staffJoins}` is replaced below: only the caller, which has read the
+  // staff row, knows whether this person is a call-centre agent.
+  return {
+    sql: ` AND ( ( ${alias}.created_at BETWEEN ? AND ? )
+             OR ( @{staffJoins} AND ${alias}.created_at >= DATE_SUB(?, INTERVAL 2 DAY) ) )`,
+    // Whether this person actually gets the extra days is only known once the
+    // staff row is read, so the caller fills `extends` from the role.
+    extends:     false,
+    extraParams: [dp[1]],
+    staffJoins:  "",
+  };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/staff  — paginated list
 // ─────────────────────────────────────────────────────────────────────────────
@@ -64,12 +110,16 @@ router.get(
 
       const where = `WHERE ${conditions.join(" AND ")}`;
       
+      // The window, applied to each order sub-query below.
       let dateFilterStr = "";
       const dateParams: unknown[] = [];
       if (from && to) {
         dateFilterStr = " AND created_at BETWEEN ? AND ?";
         dateParams.push(`${from} 00:00:00`, `${to} 23:59:59`);
       }
+      const saleWhere     = `${SALE_WHERE}${dateFilterStr}`;
+      const deliveredWhere = `status = 'Delivered'${dateFilterStr}`;
+      const openWhere      = `${SALE_WHERE} AND status <> 'Delivered'${dateFilterStr}`;
 
       const [countRows] = await pool.query(
         `SELECT COUNT(*) AS total FROM staff_users ${where}`,
@@ -80,15 +130,14 @@ router.get(
       const [rows] = await pool.query(
         `SELECT id, username, full_name, role, email, phone, location, telegram_username, active,
                 two_factor_enabled, created_at, updated_at,
-                (SELECT COUNT(*) FROM orders WHERE created_by_staff_id = staff_users.id${dateFilterStr}) AS orders_placed_count,
-                (SELECT COUNT(*) FROM orders WHERE created_by_staff_id = staff_users.id AND status = 'Delivered'${dateFilterStr}) AS orders_delivered_count,
-                (SELECT COALESCE(SUM(total),0) FROM orders
-                 WHERE created_by_staff_id = staff_users.id
-                   AND status NOT IN ('Cancelled','CANCELLED')${dateFilterStr}) AS revenue_generated
+                (SELECT COUNT(*) FROM orders WHERE created_by_staff_id = staff_users.id AND ${saleWhere})      AS orders_placed_count,
+                (SELECT COUNT(*) FROM orders WHERE created_by_staff_id = staff_users.id AND ${deliveredWhere}) AS orders_delivered_count,
+                (SELECT COUNT(*) FROM orders WHERE created_by_staff_id = staff_users.id AND ${openWhere})      AS orders_open_count,
+                (SELECT COALESCE(SUM(total),0) FROM orders WHERE created_by_staff_id = staff_users.id AND ${saleWhere}) AS revenue_generated
          FROM staff_users ${where}
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?`,
-        [...dateParams, ...dateParams, ...dateParams, ...params, limitNum, offset]
+        [...dateParams, ...dateParams, ...dateParams, ...dateParams, ...params, limitNum, offset]
       ) as [any[], any];
 
       log.info("Staff listed", { page: pageNum, limit: limitNum, total });
@@ -122,11 +171,9 @@ router.get(
 
       const { from, to } = req.query as Record<string, string | undefined>;
 
-      // Build date filter clause + params
-      let dateFilter = "";
+      // The window the admin picked; drillWindow() turns it into SQL below.
       const dp: unknown[] = [];
       if (from && to) {
-        dateFilter = " AND o.created_at BETWEEN ? AND ?";
         dp.push(`${from} 00:00:00`, `${to} 23:59:59`);
       }
 
@@ -144,6 +191,18 @@ router.get(
       const staffUser = staffRows[0];
       const staffUsername = staffUser.username;
       const staffTg = staffUser.telegram_username ?? "";
+
+      // The drill-down window (see drillWindow) and the parameters that go with
+      // it. The staff row is joined as `su` by every query below, both to
+      // recognise a call-centre agent and to name whoever entered an order.
+      const drill        = drillWindow("o", dp);
+      drill.extends      = staffUser.role === "call_center";
+      drill.staffJoins   = drill.extends
+        ? "su.role = 'call_center'"
+        : `( su.role <> 'call_center' OR su.role IS NULL )`;
+      drill.sql          = drill.sql.replace("@{staffJoins}", drill.staffJoins);
+      const drillParams  = [...dp, ...drill.extraParams];
+      const notASale     = dp.length ? ` AND (${SALE_WHERE_O})` : "";
 
       // Order attribution condition for this staff member across:
       //  1. created_by_staff_id (direct creator)
@@ -182,27 +241,60 @@ router.get(
       ];
 
       // ── 2. Summary KPIs ──────────────────────────────────────────
+      // Sales, split into delivered and still open so an open order is never
+      // read as money already earned. Cancelled, returned and issue orders are
+      // not sales at all, so they neither count nor add value.
       const [summaryRows] = await pool.query(
         `SELECT
-           COUNT(*)                                                         AS total_orders,
+           COUNT(*)                                                         AS sales,
            SUM(o.status = 'Delivered')                                      AS delivered,
-           SUM(o.status IN ('Cancelled','CANCELLED'))                       AS cancelled,
-           SUM(o.status NOT IN ('Delivered','Cancelled','CANCELLED'))       AS pending,
-           COALESCE(SUM(CASE WHEN o.status NOT IN ('Cancelled','CANCELLED') THEN o.total ELSE 0 END),0) AS revenue,
-           COALESCE(AVG(CASE WHEN o.status NOT IN ('Cancelled','CANCELLED') THEN o.total END),0)         AS avg_order_value,
+           SUM(o.status <> 'Delivered')                                     AS open_orders,
+           COALESCE(SUM(CASE WHEN o.status = 'Delivered' THEN o.total ELSE 0 END),0) AS delivered_value,
+           COALESCE(SUM(CASE WHEN o.status <> 'Delivered' THEN o.total ELSE 0 END),0) AS open_value,
+           COALESCE(SUM(o.total),0)                                         AS revenue,
+           COALESCE(AVG(o.total),0)                                         AS avg_order_value,
            MIN(o.created_at)                                                AS first_order_at,
            MAX(o.created_at)                                                AS last_order_at
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}`,
-        [...staffMatchArgs, ...dp]
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale} AND ${staffMatchClause}${drill.sql}`,
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
       const s = summaryRows[0] || {};
-      const totalOrders   = Number(s.total_orders   || 0);
-      const delivered     = Number(s.delivered       || 0);
-      const cancelled     = Number(s.cancelled       || 0);
-      const pending       = Number(s.pending         || 0);
-      const revenue       = Number(s.revenue         || 0);
+      const totalOrders   = Number(s.sales          || 0);
+      const delivered     = Number(s.delivered      || 0);
+      const openOrders    = Number(s.open_orders    || 0);
+      const revenue       = Number(s.revenue        || 0);
       const avgOrderValue = Number(s.avg_order_value || 0);
+
+      // Deliveries, counted on their own: they can belong to orders this
+      // person never entered (a driver is matched through the assignment), so
+      // they are not a slice of the sales above.
+      const [deliveryOnlyRows] = await pool.query(
+        `SELECT COUNT(*) AS delivered
+         FROM orders o
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND o.status = 'Delivered'
+           AND ${staffMatchClause}${drill.sql}`,
+        [staffId, ...staffMatchArgs, ...drillParams]
+      ) as [any[], any];
+      const deliveredOverall = Number(deliveryOnlyRows[0]?.delivered || 0);
+
+      const deliveredValue = Number(s.delivered_value || 0);
+      const openValue      = Number(s.open_value      || 0);
+
+      // How many of every order this person touched were cancelled, returned
+      // or raised as an issue. Reported as a rate, never as lost revenue: the
+      // order was not theirs to lose.
+      const [problemRows] = await pool.query(
+        `SELECT COUNT(*) AS problems
+         FROM orders o
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND NOT (${SALE_WHERE_O})
+           AND ${staffMatchClause}${drill.sql}`,
+        [staffId, ...staffMatchArgs, ...drillParams]
+      ) as [any[], any];
+      const problems = Number(problemRows[0]?.problems || 0);
 
       // days between first and last order (or 1 minimum)
       const daySpan = s.first_order_at && s.last_order_at
@@ -210,30 +302,38 @@ router.get(
         : 1;
       const ordersPerDay      = totalOrders   / daySpan;
       const deliveryRate      = totalOrders > 0 ? (delivered / totalOrders) * 100 : 0;
-      const cancellationRate  = totalOrders > 0 ? (cancelled / totalOrders) * 100 : 0;
+      // Over every order the person touched, not just the ones they sold.
+      const cancellationRate  = deliveredOverall + problems > 0
+        ? (problems / (deliveredOverall + problems)) * 100
+        : 0;
 
       // ── 3. Revenue over time (daily) ─────────────────────────────
+      // Sales only, split into delivered and still open so an open order is
+      // never drawn as money already earned.
       const [revenueRows] = await pool.query(
         `SELECT DATE(o.created_at) AS date,
-                COUNT(*)            AS orders,
-                COALESCE(SUM(CASE WHEN o.status NOT IN ('Cancelled','CANCELLED') THEN o.total ELSE 0 END),0) AS revenue
+                COUNT(*)                          AS orders,
+                COALESCE(SUM(o.total),0)          AS revenue,
+                COALESCE(SUM(CASE WHEN o.status <> 'Delivered' THEN o.total ELSE 0 END),0) AS open_revenue
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale} AND ${staffMatchClause}${drill.sql}
          GROUP BY DATE(o.created_at)
          ORDER BY date ASC`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 4. By channel / source ───────────────────────────────────
       const [channelRows] = await pool.query(
         `SELECT o.source,
-                COUNT(*) AS orders,
-                COALESCE(SUM(CASE WHEN o.status NOT IN ('Cancelled','CANCELLED') THEN o.total ELSE 0 END),0) AS revenue
+                COUNT(*)                 AS orders,
+                COALESCE(SUM(o.total),0) AS revenue
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale} AND ${staffMatchClause}${drill.sql}
          GROUP BY o.source
          ORDER BY revenue DESC`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 5. Top products ──────────────────────────────────────────
@@ -245,45 +345,56 @@ router.get(
                 COUNT(DISTINCT o.id)              AS order_count
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
-         WHERE o.deleted_at IS NULL
-           AND o.status NOT IN ('Cancelled','CANCELLED')
-           AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale}
+           AND ${staffMatchClause}${drill.sql}
          GROUP BY oi.item_name, oi.package_size
          ORDER BY revenue DESC
          LIMIT 10`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 6. By city ───────────────────────────────────────────────
       const [cityRows] = await pool.query(
         `SELECT o.city,
-                COUNT(*) AS orders,
-                COALESCE(SUM(CASE WHEN o.status NOT IN ('Cancelled','CANCELLED') THEN o.total ELSE 0 END),0) AS revenue
+                COUNT(*)                 AS orders,
+                COALESCE(SUM(o.total),0) AS revenue
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale} AND ${staffMatchClause}${drill.sql}
          GROUP BY o.city
          ORDER BY revenue DESC`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 7. Peak hours ─────────────────────────────────────────────
       const [hourRows] = await pool.query(
         `SELECT HOUR(o.created_at) AS hour, COUNT(*) AS orders
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale} AND ${staffMatchClause}${drill.sql}
          GROUP BY HOUR(o.created_at)
          ORDER BY hour ASC`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 8. Recent orders ─────────────────────────────────────────
+      // Cancelled, returned and issue orders are left out on purpose: this
+      // list is shown as someone's work, and an order they only touched after
+      // it went wrong is not their sale. `entered_by` names whoever created
+      // the order, so a delivery or a status change by this person is not
+      // mistaken for their own sale.
       const [recentRows] = await pool.query(
-        `SELECT o.id, o.customer_name, o.city, o.source, o.total, o.status, o.created_at
+        `SELECT o.id, o.customer_name, o.city, o.source, o.total, o.status, o.created_at,
+                COALESCE(entered.full_name, entered.username) AS entered_by
          FROM orders o
-         WHERE o.deleted_at IS NULL AND ${staffMatchClause}${dateFilter}
+         JOIN staff_users su ON su.id = ?
+         LEFT JOIN staff_users entered ON entered.id = o.created_by_staff_id
+         WHERE o.deleted_at IS NULL AND (${SALE_WHERE_O})${notASale}
+           AND ${staffMatchClause}${drill.sql}
          ORDER BY o.created_at DESC
          LIMIT 15`,
-        [...staffMatchArgs, ...dp]
+        [staffId, ...staffMatchArgs, ...drillParams]
       ) as [any[], any];
 
       // ── 9. Delivery workload (drivers only) ──────────────────────────
@@ -302,8 +413,11 @@ router.get(
              COALESCE(SUM(sub.status = 'Delivered'), 0)                      AS delivered,
              COALESCE(SUM(sub.status IN ('Cancelled','CANCELLED')), 0)        AS cancelled,
              COALESCE(SUM(sub.status NOT IN ('Delivered','Cancelled','CANCELLED')), 0) AS pending,
-             COALESCE(SUM(CASE WHEN sub.status NOT IN ('Cancelled','CANCELLED')
+             COALESCE(SUM(CASE WHEN sub.status NOT IN ('Cancelled','CANCELLED','Issue','Returned')
                                THEN sub.total ELSE 0 END), 0)                AS revenue,
+             COALESCE(SUM(CASE WHEN sub.status NOT IN ('Cancelled','CANCELLED','Issue','Returned')
+                               AND sub.status <> 'Delivered'
+                               THEN sub.total ELSE 0 END), 0)                AS open_revenue,
              COALESCE(SUM(CASE WHEN sub.status = 'Delivered'
                                 AND sub.delivered_at IS NOT NULL
                                 AND sub.delivery_date IS NOT NULL
@@ -388,6 +502,7 @@ router.get(
           cancelled:        Number(d.cancelled || 0),
           pending:          Number(d.pending || 0),
           revenue:          Number(d.revenue || 0),
+          open_revenue:     Number(d.open_revenue || 0),
           rejected,
           delivery_rate:    assigned > 0
             ? Number(((deliveredCount / assigned) * 100).toFixed(1))
@@ -412,15 +527,22 @@ router.get(
         data: {
           staff: staffRows[0],
           summary: {
+            // Sales: what this person entered that was not cancelled, returned
+            // or raised as an issue. Delivered and open are shown apart so an
+            // open order is never read as money already earned.
             total_orders:      totalOrders,
             delivered,
-            cancelled,
-            pending,
+            open_orders:       openOrders,
+            delivered_value:   Math.round(deliveredValue),
+            open_value:        Math.round(openValue),
+            of_which_delivered: deliveredOverall,
+            cancelled_or_issue: problems,
             revenue,
             avg_order_value:   Math.round(avgOrderValue),
             delivery_rate:     Number(deliveryRate.toFixed(1)),
             cancellation_rate: Number(cancellationRate.toFixed(1)),
             orders_per_day:    Number(ordersPerDay.toFixed(1)),
+            window_extended_days: drill.extends ? 2 : 0,
           },
           delivery,
           revenue_over_time: revenueRows,

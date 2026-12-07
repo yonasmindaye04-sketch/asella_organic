@@ -47,13 +47,24 @@ const STATUS_STYLE: Record<string, { color: string; label: string }> = {
   "in transit": { color: "text-blue-600 dark:text-blue-400",       label: "IN TRANSIT" },
   cancelled:    { color: "text-rose-600 dark:text-rose-400",       label: "CANCELLED" },
   packed:       { color: "text-violet-600 dark:text-violet-400",   label: "PACKED" },
+  // These never became sales; the order list names them instead of drawing
+  // them as grey toasts, so a problem order can never pass for a normal one.
+  issue:        { color: "text-orange-600 dark:text-orange-400",   label: "ISSUE" },
+  returned:     { color: "text-orange-600 dark:text-orange-400",   label: "RETURNED" },
 };
 
 // ── Types ────────────────────────────────────────────────────────────────────
 interface PerformanceData {
   staff: { id: string; full_name: string; role: string; email?: string; phone?: string; created_at: string };
   summary: {
-    total_orders: number; delivered: number; cancelled: number; pending: number;
+    total_orders: number; delivered: number;
+    /** Sales not delivered yet; part of total_orders, never part of the delivered count. */
+    open_orders?: number;
+    delivered_value?: number; open_value?: number;
+    /** Deliveries this person made, including orders they never sold. */
+    of_which_delivered?: number;
+    /** Orders that ended cancelled, returned or as an issue (not sales). */
+    cancelled_or_issue?: number;
     revenue: number; avg_order_value: number; delivery_rate: number;
     cancellation_rate: number; orders_per_day: number;
   };
@@ -67,7 +78,12 @@ interface PerformanceData {
   top_products: { item_name: string; package_size: string; qty: number; revenue: number; order_count: number }[];
   by_city:     { city: string; orders: number; revenue: number }[];
   peak_hours:  { hour: number; orders: number }[];
-  recent_orders: { id: string; customer_name: string; city: string; source: string; total: number; status: string; created_at: string }[];
+  recent_orders: {
+    id: string; customer_name: string; city: string; source: string;
+    total: number; status: string; created_at: string;
+    /** Whoever entered the order; not always the person this modal is about. */
+    entered_by?: string | null;
+  }[];
 }
 
 interface Props {
@@ -242,6 +258,11 @@ export default function EmployeeDetailModal({ staffId, staffName, staffRole, sta
   }, [staffId, activeFrom, activeTo, rangePreset]);
 
   const s = data?.summary;
+  // How the sales figure splits. Older responses may not carry the split, so
+  // the open part falls back to "everything that is not delivered".
+  const openCount     = s?.open_orders ?? (s ? Math.max(0, s.total_orders - s.delivered) : 0);
+  const openValue     = s?.open_value   ?? 0;
+  const problemCount  = s?.cancelled_or_issue ?? 0;
   const fmt = (n: number) => n.toLocaleString();
   const fmtEtb = (n: number) => `ETB ${n.toLocaleString()}`;
 
@@ -522,11 +543,11 @@ export default function EmployeeDetailModal({ staffId, staffName, staffRole, sta
                     </div>
                   )}
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                    <KpiChip icon="payments"        label="Revenue"        value={fmtEtb(s.revenue)}          accent={CHART.green700} />
-                    <KpiChip icon="shopping_bag"    label="Orders"         value={fmt(s.total_orders)}        sub={`${s.delivered} delivered`} accent={CHART.mutedInk} />
-                    <KpiChip icon="check_circle"    label="Delivery Rate"  value={`${s.delivery_rate}%`}      sub={`${s.delivered} of ${s.total_orders}`} accent={CHART.green500} />
-                    <KpiChip icon="cancel"          label="Cancel Rate"    value={`${s.cancellation_rate}%`}  sub={`${s.cancelled} cancelled`} accent={CHART.red} />
-                    <KpiChip icon="bar_chart"       label="Avg Order"      value={fmtEtb(s.avg_order_value)}  accent={CHART.gold} />
+                    <KpiChip icon="payments"        label="Revenue"        value={fmtEtb(s.revenue)}          sub={openValue > 0 ? `${fmtEtb(Math.round(openValue))} still open` : "all delivered"} accent={CHART.green700} />
+                    <KpiChip icon="shopping_bag"    label="Orders"         value={fmt(s.total_orders)}        sub={`${s.delivered} delivered · ${openCount} open`} accent={CHART.mutedInk} />
+                    <KpiChip icon="check_circle"    label="Delivery Rate"  value={`${s.delivery_rate}%`}      sub={`${s.delivered} of ${s.total_orders} sold`} accent={CHART.green500} />
+                    <KpiChip icon="cancel"          label="Cancel Rate"    value={`${s.cancellation_rate}%`}  sub={`${problemCount} cancelled / issue`} accent={CHART.red} />
+                    <KpiChip icon="bar_chart"       label="Avg Order"      value={fmtEtb(s.avg_order_value)}  sub="delivered + open" accent={CHART.gold} />
                     <KpiChip icon="today"           label="Orders / Day"   value={`${s.orders_per_day}`}      accent={CHART.inkSoft} />
                   </div>
                 </section>
@@ -720,7 +741,14 @@ export default function EmployeeDetailModal({ staffId, staffName, staffRole, sta
                             return (
                               <tr key={o.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors">
                                 <td className="px-4 py-3 font-mono text-xs sm:text-sm font-bold text-zinc-900 dark:text-zinc-100">{o.id}</td>
-                                <td className="px-4 py-3 font-bold font-heading text-zinc-900 dark:text-zinc-100 hidden sm:table-cell truncate max-w-[160px]">{o.customer_name}</td>
+                                <td className="px-4 py-3 font-bold font-heading text-zinc-900 dark:text-zinc-100 hidden sm:table-cell truncate max-w-[160px]">
+                                  {o.customer_name}
+                                  {o.entered_by && o.entered_by !== staffName && (
+                                    <span className="block text-[10px] font-medium text-zinc-500 dark:text-zinc-400 normal-case">
+                                      entered by {o.entered_by}
+                                    </span>
+                                  )}
+                                </td>
                                 <td className="px-4 py-3 hidden md:table-cell">
                                   <span className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold font-heading" style={{ color: src.color }}>
                                     <span className="material-symbols-outlined text-sm">{src.icon}</span>

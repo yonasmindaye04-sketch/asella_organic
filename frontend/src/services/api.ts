@@ -231,8 +231,13 @@ export interface StaffProfile {
   email:             string | null;
   active:            boolean;
   two_factor_enabled: boolean;
+  /** Sales entered in the window: delivered and still open, problems excluded. */
   orders_placed_count?:    number;
   orders_delivered_count?: number;
+  /** Part of orders_placed_count that has not reached Delivered yet. */
+  orders_open_count?:      number;
+  /** Value of every sale in the window, delivered and open together. */
+  revenue_generated?:      number;
 }
 
 export const auth = {

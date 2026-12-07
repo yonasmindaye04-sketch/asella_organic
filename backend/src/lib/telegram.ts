@@ -794,52 +794,191 @@ export async function sendVendorPO(
   }
 }
 
-export async function sendMorningBriefing(): Promise<void> {
+// ── Morning briefing ────────────────────────────────────────────────────────
+//
+// The briefing answers two questions: what did yesterday bring in, and what is
+// still waiting on us. Both are counted in Ethiopian business days, not in the
+// server's UTC days — the cron fires at 08:00 Addis time (05:00 UTC), so a
+// "yesterday" taken from the clock in UTC would have stopped three hours before
+// the business day ended, and the day could not be filled after it had been
+// reported.
+
+const BRIEFING_TZ = "Africa/Addis_Ababa";
+
+/** Orders that are still owed to a customer. Problems are tracked apart. */
+const OPEN_ORDER_STATUSES   = ["Pending", "Confirmed", "Packed", "Processing", "In Transit", "Out for Delivery"];
+/** Cancelled, returned and issue orders: recorded, never counted as sales. */
+const PROBLEM_ORDER_STATUSES = ["Cancelled", "CANCELLED", "Returned", "Issue"];
+
+/**
+ * The Addis calendar day an order was placed on, as YYYY-MM-DD.
+ *
+ * `o.created_at` is UTC. Shifting it by the fixed +03:00 offset and grouping
+ * on the DATE keeps that grouping visible in the result, whereas a bare
+ * DATE_FORMAT string sorts before any datetime — the daily rows would then all
+ * appear on the first day of the window.
+ */
+const LOCAL_DAY_SQL = `DATE(DATE_ADD(o.created_at, INTERVAL 3 HOUR))`;
+
+/** Addis wall-clock hour of an order, 0-23. */
+const LOCAL_HOUR_SQL = `HOUR(DATE_ADD(o.created_at, INTERVAL 3 HOUR))`;
+
+/**
+ * The current date and time in Addis Ababa, whatever the server clock says.
+ * Ethiopia is UTC+3 all year round and has no daylight saving, so this is a
+ * fixed offset; it is still taken from Intl so the rule lives in one place.
+ */
+export function addisNow(at: Date = new Date()): { date: string; hour: number } {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone:  BRIEFING_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day:   "2-digit",
+    hour:  "2-digit",
+    hour12: false,
+  }).formatToParts(at);
+
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  return { date: `${get("year")}-${get("month")}-${get("day")}`, hour: Number(get("hour")) % 24 };
+}
+
+/** The Addis day before `date` (a YYYY-MM-DD string). */
+export function previousDay(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/** "07 Dec 2026" */
+function readableDay(date: string): string {
+  return new Date(`${date}T00:00:00Z`)
+    .toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+}
+
+/** "ETB 1,234" — thousands separators, never a stray decimal tail. */
+function etb(value: unknown): string {
+  return `ETB ${Math.round(Number(value) || 0).toLocaleString("en-GB")}`;
+}
+
+/**
+ * The text of the briefing. Kept pure so it can be checked without Telegram:
+ * every figure comes from `stats` and the wording states which day it covers.
+ */
+export function buildMorningBriefingMessage(
+  day: string,
+  stats: {
+    orders: number; revenue: number; delivered: number; open: number;
+    nightOrders: number; nightRevenue: number;
+    pending: number; problems: number;
+  }
+): string {
+  const lines = [
+    ` *Morning Briefing — Asella Organic*`,
+    `━━━━━━━━━━━━━━━━━━`,
+    ` *${readableDay(day)}* (full day, Addis time)`,
+    `   Sales: *${stats.orders}* orders · *${etb(stats.revenue)}*`,
+    `   Delivered: *${stats.delivered}* · Open: *${stats.open}*`,
+  ];
+
+  // Orders taken after the early run: the day was already reported once, so
+  // they are named rather than folded into a figure that has been seen.
+  if (stats.nightOrders > 0) {
+    lines.push(`   Late additions: *+${stats.nightOrders}* (${etb(stats.nightRevenue)})`);
+  }
+
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━`,
+    ` Open now: *${stats.pending}*`,
+    ` Cancelled / issue: *${stats.problems}*`
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Send the morning briefing to the admin chat.
+ *
+ * `early` is the 08:00 run, which reports the two days before today so the
+ * previous day is complete when it is reported. The later runs re-report that
+ * day in case it was still being filled; each carries its own idempotency key,
+ * so every figure is delivered exactly once.
+ */
+export async function sendMorningBriefing(options: { slot?: string } = {}): Promise<void> {
   const adminChat = process.env.TELEGRAM_ADMIN_CHAT_ID;
   if (!adminChat) return;
+
+  const slot = options.slot ?? "daily";
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const todayKey = -Math.abs(parseInt(today.replace(/-/g, ''), 10));
+    // The day being reported, in Addis time: the early run covers the day it
+    // has just left behind, the later runs re-report that same day.
+    const { date: today } = addisNow();
+    const yesterday      = previousDay(today);
+    const reportDay      = slot === "early" ? previousDay(yesterday) : yesterday;
+
+    // One message per day and slot. -Math.abs() of the date is not unique in
+    // this space, and it cannot express the slot; this key can be read back.
+    const briefingKey = Number(`9${today.replace(/-/g, "")}`);
 
     const [claim] = await pool.query(
       `INSERT IGNORE INTO webhook_events (update_id) VALUES (?)`,
-      [todayKey]
+      [briefingKey]
     ) as [any, any];
-
     if (claim.affectedRows === 0) {
-      console.log(`[sendMorningBriefing] Already sent for ${today} — skipping`);
+      console.log(`[sendMorningBriefing] ${slot} briefing for ${reportDay} already sent — skipping`);
       return;
     }
 
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    const [statsRes, pendingRes] = await Promise.all([
+    const salesWhere   = `o.deleted_at IS NULL AND ${LOCAL_DAY_SQL} = ? AND o.status NOT IN (${PROBLEM_ORDER_STATUSES.map((s) => `'${s}'`).join(",")})`;
+    const pendingWhere = `o.deleted_at IS NULL AND o.status IN (${OPEN_ORDER_STATUSES.map((s) => `'${s}'`).join(",")})`;
+    const problemWhere = `o.deleted_at IS NULL AND o.status IN (${PROBLEM_ORDER_STATUSES.map((s) => `'${s}'`).join(",")})`;
+
+    const [
+      [dayRows], [nightRows], [pendingRows], [problemRows],
+    ] = await Promise.all([
       pool.query(
-        `SELECT COUNT(*) AS orders, COALESCE(SUM(total),0) AS revenue
-         FROM orders WHERE DATE(created_at) = ?`,
-        [yesterday]
-      ),
-      pool.query(`SELECT COUNT(*) AS count FROM orders WHERE status = 'Pending'`),
-    ]) as [[any[], any], [any[], any]];
+        `SELECT COUNT(*) AS orders,
+                COALESCE(SUM(o.total),0) AS revenue,
+                COALESCE(SUM(CASE WHEN o.status = 'Delivered' THEN 1 ELSE 0 END),0) AS delivered
+         FROM orders o WHERE ${salesWhere}`,
+        [reportDay]
+      ) as Promise<[any[], any]>,
+      // Sales recorded after this message went out, so extras are visible.
+      slot === "early"
+        ? (pool.query(
+            `SELECT COUNT(*) AS orders, COALESCE(SUM(o.total),0) AS revenue
+             FROM orders o WHERE ${salesWhere} AND ${LOCAL_HOUR_SQL} >= 8`,
+            [reportDay]
+          ) as Promise<[any[], any]>)
+        : Promise.resolve([[] as any[], [] as any[]] as [any[], any]),
+      pool.query(
+        `SELECT COUNT(*) AS count FROM orders o WHERE ${pendingWhere}`
+      ) as Promise<[any[], any]>,
+      pool.query(
+        `SELECT COUNT(*) AS count FROM orders o WHERE ${problemWhere}`
+      ) as Promise<[any[], any]>,
+    ]);
 
-    const s = statsRes[0][0];
-    const p = pendingRes[0][0];
+    const orders   = Number(dayRows?.[0]?.orders   ?? 0);
+    const revenue  = Number(dayRows?.[0]?.revenue  ?? 0);
+    const delivered = Number(dayRows?.[0]?.delivered ?? 0);
 
-    await sendWithButtons(
-      adminChat,
-      ` *Morning Briefing — Asella Organic*\n━━━━━━━━━━━━━━━━━━\n` +
-      ` Yesterday (${yesterday}):\n` +
-      `   Orders: *${s?.orders ?? 0}* | Revenue: *ETB ${Number(s?.revenue ?? 0).toLocaleString()}*\n` +
-      `━━━━━━━━━━━━━━━━━━\n` +
-      ` Pending now: *${p?.count ?? 0}*`,
+    const message = buildMorningBriefingMessage(reportDay, {
+      orders,
+      revenue,
+      delivered,
+      open:         Math.max(0, orders - delivered),
+      nightOrders:  Number(nightRows?.[0]?.orders  ?? 0),
+      nightRevenue: Number(nightRows?.[0]?.revenue ?? 0),
+      pending:      Number(pendingRows?.[0]?.count ?? 0),
+      problems:     Number(problemRows?.[0]?.count ?? 0),
+    });
+
+    await sendWithButtons(adminChat, message, [
       [
-        [
-          { text: " Pending Orders", callback_data: "pending_orders" },
-          { text: " Stats",          callback_data: "analytics_summary" },
-        ],
-      ]
-    );
-
-
+        { text: " Pending Orders", callback_data: "pending_orders" },
+        { text: " Stats",          callback_data: "analytics_summary" },
+      ],
+    ]);
   } catch (err) {
     console.error("[sendMorningBriefing]", err);
   }

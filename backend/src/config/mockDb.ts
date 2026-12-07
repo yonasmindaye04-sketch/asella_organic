@@ -2123,7 +2123,8 @@ export async function executeMockQuery(
       );
       return [user ? [user] : [], []];
     }
-    // Staff list with order metrics
+    // Staff list with order metrics. The window appears once per metric, so it
+    // is read from the first pair of parameters only.
     const hasDateWindow = sqlLower.includes("created_at between ? and ?");
     const fromDate = hasDateWindow && params[0] ? String(params[0]).slice(0, 10) : null;
     const toDate = hasDateWindow && params[1] ? String(params[1]).slice(0, 10) : null;
@@ -2139,15 +2140,19 @@ export async function executeMockQuery(
           }
           return true;
         });
-        const delivered = staffOrders.filter((o) => o.status === "Delivered");
-        const valid = staffOrders.filter(
+        // Mirrors backend/src/routes/staff.ts: cancelled, returned and issue
+        // orders are not sales, so they count nowhere. Delivered and open are
+        // counted apart so an open order is never read as revenue earned.
+        const sales = staffOrders.filter(
           (o) => !["Cancelled", "CANCELLED", "Returned", "Issue"].includes(o.status)
         );
+        const delivered = sales.filter((o) => o.status === "Delivered");
         return {
           ...u,
-          orders_placed_count: staffOrders.length,
+          orders_placed_count: sales.length,
           orders_delivered_count: delivered.length,
-          revenue_generated: valid.reduce((s, o) => s + Number(o.total || 0), 0),
+          orders_open_count: sales.length - delivered.length,
+          revenue_generated: sales.reduce((s, o) => s + Number(o.total || 0), 0),
         };
       });
     return [enriched, []];

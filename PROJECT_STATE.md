@@ -680,7 +680,7 @@ Known-broken local mapping: `utils/image.ts:228` references `Neuherb Shilajit ge
 
 | # | What | Where | Schedule | Registered by |
 |---|---|---|---|---|
-| J1 | `sendMorningBriefing` | `backend/src/lib/telegram.ts:611-660` | `cron.schedule("0 8 * * *", …, { timezone: "Africa/Addis_Ababa" })` | `backend/src/server.ts:40-42` — **module scope, runs on every process start** |
+| J1 | `sendMorningBriefing` | `backend/src/lib/telegram.ts` (`sendMorningBriefing`, `buildMorningBriefingMessage`, `addisNow`) | `0 8` (early), `0 13` (afternoon), `30 19` (evening) `* * *`, `{ timezone: "Africa/Addis_Ababa" }` — each slot has its own idempotency key, so the day is reported once per slot | `backend/src/server.ts:69-82` — **module scope, runs on every process start** |
 | J2 | `sendWeeklyAffiliateReports` | `backend/src/scripts/affiliate-report-cron.ts:31-109` | `cron.schedule("0 8 * * 1", …, { timezone: "Africa/Addis_Ababa" })` | `backend/src/server.ts:45-49` |
 | J3 | `usedResetTokens.clear()` | `backend/src/routes/auth.ts:33` | `setInterval(…, 20 min)` | module scope |
 | J4 | `initBotConfiguration()` | `backend/src/lib/telegram.ts:251` | once on boot (`server.ts:19`) | `void`-called |
@@ -692,12 +692,13 @@ Known-broken local mapping: `utils/image.ts:228` references `Neuherb Shilajit ge
 
 ### 6.2 What each job does externally
 
-**J1 — Morning briefing** (`lib/telegram.ts:611-660`)
-- Reads: `TELEGRAM_ADMIN_CHAT_ID` (L612); returns silently if unset (L613).
-- Lock: `INSERT IGNORE INTO webhook_events (update_id)` with `update_id = -abs(YYYYMMDD)` as an int (L615-621); `affectedRows === 0` → skip (L623-626).
-- Writes: none to business tables.
-- Sends: one Telegram message with yesterday's order count + revenue and current Pending count, plus two inline buttons (`pending_orders`, `analytics_summary`) (L641-654).
-- Errors: `catch` + `console.error` (L657-659).
+**J1 — Morning briefing** (`lib/telegram.ts`, `sendMorningBriefing`)
+- Reads: `TELEGRAM_ADMIN_CHAT_ID`; returns silently if unset.
+- Lock: `INSERT IGNORE INTO webhook_events (update_id)` with `update_id = 9YYYYMMDD` as an int; `affectedRows === 0` → skip. One message per day and slot.
+- Counts in Addis days (+03:00), never in UTC: `DATE(DATE_ADD(o.created_at, INTERVAL 3 HOUR))`. The earlier version used `new Date().toISOString()`, i.e. the UTC date, so at 08:00 Addis it reported a day that ended at 03:00.
+- Sales = orders not cancelled / returned / issue. Reports that day's sale count and value, the delivered/open split, the current open backlog across every live status (`Pending, Confirmed, Packed, Processing, In Transit, Out for Delivery`), and the cancelled/issue count apart. Soft-deleted orders are ignored everywhere.
+- Sends: one Telegram message + two inline buttons (`pending_orders`, `analytics_summary`).
+- Errors: `catch` + `console.error`.
 
 **J2 — Weekly affiliate report** (`src/scripts/affiliate-report-cron.ts`)
 - Requires SMTP (`isMailConfigured()`, L34-37) — otherwise it logs and returns.
