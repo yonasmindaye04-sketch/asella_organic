@@ -840,7 +840,7 @@ const OrderTracking: React.FC = () => {
   };
 
   /** True when this line was priced away from the catalogue. */
-  const isLinePriced = (item: { unit_price: number; original_price?: number }) => {
+  const isLinePriced = (item: { unit_price: number; original_price?: number | null }) => {
     const catalogue = Number(item.original_price ?? item.unit_price);
     const charged = Number(item.unit_price);
     return Number.isFinite(charged) && Math.abs(charged - catalogue) > 0.001;
