@@ -1,5 +1,50 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-07] — Revenue Means Delivered and Open Sales, Not Everything Typed In
+
+### The problem
+
+The staff leaderboard answered "what did this person sell?" by counting every
+order they had entered and summing every total that was not `Cancelled`.
+`In Transit`, `Issue` and `Returned` orders were therefore reported as revenue,
+and so was every order still sitting at `Pending`. The employee detail modal
+showed one figure without saying how much of it had actually been delivered.
+
+The morning briefing had a second problem. It fired at 08:00 EAT and computed
+"yesterday" from the server clock in UTC, so the day it reported had stopped
+three hours before the Ethiopian business day ended, and an order entered
+after 08:00 was never reported by any briefing.
+
+### The change
+
+- **One definition of a sale.** Cancelled, returned and issue orders are not
+  sales and count nowhere. Everything else is, and the API now returns the
+  split: `total_orders`, `delivered`, `open_orders`, `cancelled_or_issue`,
+  `delivered_value` and `open_value`.
+- **The modal says which is which.** Revenue shows how much is still open,
+  Orders shows `delivered · open`, and recent orders carry the person who
+  entered them, because deliveries are not always made by the seller.
+- **The briefing uses the Addis calendar.** Days and hours are grouped from
+  `created_at` shifted to UTC+3, and the day boundary comes from the Addis
+  clock rather than the server's.
+- **Three briefing slots** — 08:00, 13:00 and 19:30 Addis — each with its own
+  idempotency key, so a late order is reported by the next slot and nothing is
+  sent twice.
+
+### Verification
+
+- New `staff-performance.test.ts` (6 cases) and `EmployeePerformance.test.tsx`
+  (2 cases); `telegram-lib.test.ts` extended to 53 cases.
+- Backend unit 34 suites / 556 tests, frontend 16 files / 126 tests.
+- Targeted integration suites 63/63 (`staff-performance`, `telegram`,
+  `notification`, `order-tracking-token`, `order-item-price-override`,
+  `order-backorder-items`).
+- `tsc --noEmit` and `eslint` clean (0 errors) on both workspaces.
+
+### Deploy notes
+
+No migration. Ships with the franchise-identity change (`1f4c489`) — the same
+zips carry both.
 ## [2026-12-04] — A Bulk Order Stops Forgetting It Is a Bulk Order
 
 ### The problem
