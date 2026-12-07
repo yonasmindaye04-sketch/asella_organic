@@ -7,6 +7,7 @@ import { TelegramProvider } from './context/TelegramContext';
 import { SiteAssetsProvider } from './context/SiteAssetsContext';
 import LoadingSpinner       from './components/ui/LoadingSpinner';
 import TopProgressBar       from './components/ui/TopProgressBar';
+import UpdateNotice        from './components/ui/UpdateNotice';
 
 const Storefront           = lazy(() => import('./pages/Storefront'));
 const Checkout             = lazy(() => import('./pages/Checkout'));
@@ -57,6 +58,7 @@ function App() {
             <SiteAssetsProvider>
             <ToastProvider>
               <TopProgressBar />
+              <UpdateNotice />
               <Suspense fallback={<LoadingSpinner />}>
                 <Routes>
                   {/* Public */}

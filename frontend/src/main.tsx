@@ -5,6 +5,7 @@ import { store } from './store'
 import App from './App.tsx'
 import './index.css'
 import { registerServiceWorker } from './lib/sw-register'
+import { stripVersionParam } from './lib/update-notice'
 import { initSentry, SentryErrorBoundary, getSentry } from './lib/sentry'
 
 // Initialize Sentry (no-op if VITE_SENTRY_DSN is not set)
@@ -35,6 +36,9 @@ window.addEventListener('vite:preloadError', (event) => {
     window.location.reload();
   }
 });
+
+// The ?v= handshake a Reload button used must not stay in the address bar.
+stripVersionParam();
 
 // PWA: register the service worker for offline catalog + install-to-home-screen.
 // Only runs in production builds (see src/lib/sw-register.ts).

@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
+import { execFileSync } from 'node:child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -408,4 +409,20 @@ if (fs.existsSync(distTmaPath)) {
   console.log('✅ dist/tma.html is CSP safe and loads the Telegram SDK.');
 } else {
   console.warn('⚠️  dist/tma.html not found. Was the Mini App entry built?');
+}
+
+// 5. Describe this build for the "New version available" notice.
+//
+// WHY: the notice compares the running page against dist/release.json.
+// Writing it here means no deploy can ship without it, so a release that
+// nobody described still announces itself and offers the reload.
+if (fs.existsSync(distDir)) {
+  const releaseScript = path.join(__dirname, 'write-release.mjs');
+  if (fs.existsSync(releaseScript)) {
+    try {
+      execFileSync(process.execPath, [releaseScript], { stdio: 'inherit' });
+    } catch (err) {
+      console.warn('⚠️  dist/release.json was not written:', err && err.message);
+    }
+  }
 }

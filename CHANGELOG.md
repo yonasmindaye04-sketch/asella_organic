@@ -1,5 +1,51 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-07] — The Shop Tells You When It Changed
+
+### The problem
+
+A deploy replaced the files on the server, but every tab that was already
+open kept running the previous JavaScript until the visitor thought to
+reload. Right after a fix the shop was least fixed for the people most
+likely to hit the bug. The existing service-worker banner only appeared when
+the worker replaced itself, and it was a bare grey strip saying
+"New version available."
+
+### The change
+
+- `/release.json` is written into `dist/` by `npm run build`
+  (`scripts/write-release.mjs`, called from `scripts/postbuild.js`), so every
+  archive ships it. Its id is derived from the build itself, so rebuilding an
+  unchanged site does not announce a new version.
+- `UpdateNotice` polls it every 5 minutes, on focus, and when the tab becomes
+  visible again. When the id differs from the one the page booted with, a
+  small card appears at the bottom: what changed (at most two lines), the
+  time in Addis, a Reload button and a quiet Later button.
+- The page never reloads itself — a reload mid-order would throw away real
+  work. Only the button reloads, and it is a hard reload: cached files are
+  dropped, the service worker is unregistered, and the page is fetched again
+  under a one-off `?v=` parameter so no cache can replay the old shell.
+  `stripVersionParam()` removes it from the address bar on boot.
+- Later hides that version for the rest of the visit; the next deploy still
+  announces itself.
+- The notice only runs on `asellaorganic.com`, so dev servers and test runs
+  never poll.
+
+### Verification
+
+- `tests/update-notice.test.ts` (10 cases: no-store fetch, offline and 404
+  fallbacks, poll interval, production-host rule, cache clearing, worker
+  unregistration, the `?v=` parameter, and the reload-always path).
+- `tests/components/UpdateNotice.test.tsx` (6 cases: silent while current,
+  appears with details after a deploy, drops a third note, honours a
+  dismissal, Later remembers, and never navigates by itself).
+- Frontend 18 files / 147 tests; `tsc` clean; `eslint` 0 errors.
+
+### Deploy notes
+
+No migration. The frontend archive gains one file (`release.json`).
+`docs/UPDATE_NOTICE.md` documents the optional one-line announcement.
+
 ## [2026-12-07] — The Price Is Typed Where the Quantity Is
 
 ### The problem
