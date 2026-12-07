@@ -232,6 +232,34 @@ const OrderItemIdSchema = z
   .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "Invalid order item id");
 
 /**
+ * An administrator typing a price straight into the item editor.
+ *
+ * The item editor is the screen staff actually use, so the price is part of
+ * the same request as the product and the quantity. It is honoured only for
+ * an administrator; for every other role the field is ignored and the
+ * catalogue owns the price, exactly as before. The reason is optional here
+ * (the discount is already attributed to the admin who saved the edit) and
+ * defaults to a fixed audit note.
+ *
+ * An empty string is how the editor says "keep the catalogue price", so it
+ * is transformed away rather than sent to the price validator.
+ */
+const UpdateOrderItemPriceSchema = z.preprocess(
+  (raw) => (raw === "" || raw === null ? undefined : raw),
+  z.coerce
+    .number()
+    .positive("A negotiated price must be greater than 0")
+    .max(9999999)
+    .optional()
+);
+
+const UpdateOrderItemReasonSchema = z
+  .string()
+  .trim()
+  .max(255)
+  .optional();
+
+/**
  * The staff editor replaces the complete item list for an order. `id` is the
  * existing order_items row id. It is not part of CreateOrderSchema: a public
  * customer must never be able to name an order line they are creating.
@@ -243,6 +271,12 @@ const OrderItemIdSchema = z
  */
 const UpdateOrderItemSchema = OrderItemSchema.extend({
   id: OrderItemIdSchema.optional(),
+  // Administrator-only, honoured in the route by role: the general item
+  // editor lets an admin set the price on the same screen where the
+  // product and the quantity are set. Every other role keeps the
+  // catalogue price.
+  price: UpdateOrderItemPriceSchema,
+  price_reason: UpdateOrderItemReasonSchema,
 });
 
 export const UpdateItemsSchema = z.object({

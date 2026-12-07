@@ -538,6 +538,9 @@ export interface Order {
     package_size: string;
     quantity: number;
     unit_price: number;
+    /** Catalogue price when an administrator negotiated a lower one. */
+    original_price?: number;
+    override_reason?: string | null;
   }>;
   created_at:     string;
   /** The capability for the full public tracking page (ASE-2026-026). */
@@ -562,7 +565,7 @@ export const orders = {
   updateStatus:  (id: string, status: string, note?: string) =>
     api.patch(`/api/orders/${id}/status`, { status, note }),
   updatePayment: (id: string, body: unknown)          => api.patch(`/api/orders/${id}/payment`, body),
-  updateItems:   (id: string, items: Array<{ name: string; package_size: string; quantity: number; unit_price: number }>) =>
+  updateItems:   (id: string, items: Array<{ name: string; package_size: string; quantity: number; unit_price: number; price?: number }>) =>
     api.patch(`/api/orders/${id}/items`, { items }),
   delete:        (id: string, twoFaToken: string)     => api.delete(`/api/orders/${id}`, { "x-2fa-token": twoFaToken }),
 };

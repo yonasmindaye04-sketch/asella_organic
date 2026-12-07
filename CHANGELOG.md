@@ -1,5 +1,51 @@
 # Asella Organic — Changelog & Activity Log
 
+## [2026-12-07] — The Price Is Typed Where the Quantity Is
+
+### The problem
+
+Changing what an order line is charged meant leaving the item editor: the
+negotiated-price panel, the reason box and a separate save. The price box the
+shop actually asked for — next to the quantity — did not exist, and the
+negotiated panel only appeared on orders classified as bulk or franchise.
+
+### The change
+
+- The item editor has a **price box beside the quantity box** for
+  administrators. It is filled with the price currently charged and saved in
+  the same "Save Item Changes" step as the product and the quantity.
+- It works on **any order**, retail included. There is no classification step
+  first.
+- The server only honours it for an administrator: `PATCH /api/orders/:id/items`
+  ignores the field for managers, store managers and staff, so the catalogue
+  keeps owning the price for them.
+- The price can lower a line but never exceed the catalogue (lowering is the
+  case the shop asked for; a raise is still a catalogue change), a blank box
+  means "catalogue price" rather than "free", and 0 is refused.
+- Paid, Delivered, Cancelled, Returned and Issue orders refuse a price change
+  with a 409 and an explanation under the box; the quantity can still be
+  edited at catalogue price.
+- Every typed price writes `ORDER_ITEM_PRICE_OVERRIDE` to `audit_log` with the
+  old price, the new price, the actor and `source: "item_editor"`, and keeps
+  the catalogue value on `order_items.original_price`.
+
+### Verification
+
+- New `backend/tests/integration/order-item-editor-price.test.ts` (8 cases:
+  manager ignored, above-catalogue refused, zero refused, price charged and
+  audited, price kept on a later quantity edit, catalogue price clears the
+  discount, paid and delivered orders refuse it).
+- 5 new cases in `frontend/tests/components/OrderTracking.test.tsx` (box shown
+  to an admin with the charged price, price sent with the save, nothing sent
+  when unchanged, 0 refused before the request, no box for a manager).
+- Backend unit 34 suites / 556 tests; frontend 16 files / 131 tests; `tsc` and
+  `eslint` clean on both workspaces.
+
+### Deploy notes
+
+No migration. Ships with the franchise identity change (`1f4c489`) and the
+reporting change (`0f0c5d3`) — one frontend and one backend zip carry all of it.
+
 ## [2026-12-07] — Revenue Means Delivered and Open Sales, Not Everything Typed In
 
 ### The problem

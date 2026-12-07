@@ -673,3 +673,125 @@ describe("OrderTracking — backorder lines (ASE-2026-030)", () => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// The price box in the item editor — admin types the price beside the quantity
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("OrderTracking — price box in the item editor", () => {
+  const RETAIL = {
+    id: "ORD-001",
+    customer_name: "Abebe G",
+    phone: "+251911",
+    city: "Addis",
+    source: "website",
+    order_type: "Online",
+    status: "Pending",
+    payment_status: "unpaid",
+    total: 950,
+    notes: "ordinary retail order",
+    created_at: new Date().toISOString(),
+    items: [
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        item_name: "Chia Seed",
+        package_size: "250g",
+        quantity: 1,
+        unit_price: 950,
+        original_price: 950,
+        override_reason: null,
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.get.mockImplementation((url: string) => {
+      if (url.includes("/api/orders/ORD-001")) {
+        return Promise.resolve({ success: true, data: RETAIL });
+      }
+      if (url.includes("/api/products")) {
+        return Promise.resolve({
+          success: true,
+          data: [{ id: "p-chia", name: "Chia Seed", package_size: "250g", price: 950 }],
+        });
+      }
+      return Promise.resolve({
+        success: true,
+        data: MOCK_ORDERS,
+        meta: { pages: 1, total: MOCK_ORDERS.length, page: 1, limit: 2000 },
+      });
+    });
+    mockApi.patch.mockResolvedValue({ success: true, data: { id: "ORD-001", total: 700 } });
+  });
+
+  async function openItemEditor(role: string) {
+    renderOrderTracking(role);
+    await waitFor(() => expect(screen.getByText("Abebe G")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Abebe G"));
+    await waitFor(() => expect(screen.getByText(/modify order items/i, { selector: "button" })).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/modify order items/i, { selector: "button" }));
+    await waitFor(() => expect(screen.getByLabelText("Price for Chia Seed")).toBeInTheDocument());
+  }
+
+  it("shows a price box beside the quantity for an administrator", async () => {
+    await openItemEditor("admin");
+    const price = screen.getByLabelText("Price for Chia Seed") as HTMLInputElement;
+    expect(price.value).toBe("950");
+  });
+
+  it("sends the typed price with the item save", async () => {
+    await openItemEditor("admin");
+    fireEvent.change(screen.getByLabelText("Price for Chia Seed"), { target: { value: "700" } });
+    fireEvent.click(screen.getByRole("button", { name: /save item changes/i }));
+
+    await waitFor(() => {
+      const call = mockApi.patch.mock.calls.find((c: unknown[]) => c[0] === "/api/orders/ORD-001/items");
+      expect(call).toBeDefined();
+      expect(call?.[1]).toEqual({
+        items: [
+          expect.objectContaining({
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Chia Seed",
+            quantity: 1,
+            price: 700,
+          }),
+        ],
+      });
+    });
+  });
+
+  it("does not send a price when the line stays at the catalogue price", async () => {
+    await openItemEditor("admin");
+    fireEvent.click(screen.getByRole("button", { name: /save item changes/i }));
+
+    await waitFor(() => {
+      const call = mockApi.patch.mock.calls.find((c: unknown[]) => c[0] === "/api/orders/ORD-001/items");
+      expect(call).toBeDefined();
+      expect((call?.[1] as any).items[0]).not.toHaveProperty("price");
+    });
+  });
+
+  it("refuses a zero price before it reaches the server", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    await openItemEditor("admin");
+    fireEvent.change(screen.getByLabelText("Price for Chia Seed"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: /save item changes/i }));
+
+    expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/greater than 0/i));
+    expect(
+      mockApi.patch.mock.calls.some((c: unknown[]) => c[0] === "/api/orders/ORD-001/items")
+    ).toBe(false);
+    alertSpy.mockRestore();
+  });
+
+  it("gives a manager no price box at all", async () => {
+    renderOrderTracking("manager");
+    await waitFor(() => expect(screen.getByText("Abebe G")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("Abebe G"));
+    await waitFor(() => expect(screen.getByText(/modify order items/i, { selector: "button" })).toBeInTheDocument());
+    fireEvent.click(screen.getByText(/modify order items/i, { selector: "button" }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /save item changes/i })).toBeInTheDocument());
+    expect(screen.queryByLabelText("Price for Chia Seed")).not.toBeInTheDocument();
+  });
+});

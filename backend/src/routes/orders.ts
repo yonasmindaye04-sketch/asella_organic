@@ -1833,9 +1833,14 @@ router.patch(
         name: string;
         package_size: string;
         quantity: number;
+        price?: number;
+        price_reason?: string;
       }>;
     };
     const orderId = String(req.params.id);
+    // The price box in the item editor is an administrator's capability.
+    // For every other role the field is ignored here, whatever was sent.
+    const isAdmin = req.user?.role === "admin";
     const connection = await pool.getConnection();
 
     try {
@@ -1843,7 +1848,8 @@ router.patch(
 
       // 0. Fetch the order's current status — stock is only live once Delivered
       const [orderRows] = await connection.query(
-        `SELECT status, created_by_staff_id, order_type, backorder_items
+        `SELECT status, created_by_staff_id, order_type, backorder_items,
+                payment_status, total
            FROM orders WHERE id = ? AND deleted_at IS NULL`,
         [orderId]
       ) as [any[], any];
@@ -1859,6 +1865,29 @@ router.patch(
         await connection.rollback();
         res.status(403).json({ success: false, error: "Forbidden: store managers can only edit items on pickup orders or self-created orders" });
         return;
+      }
+
+      // An administrator's typed price changes what the customer is charged,
+      // so it cannot land on an order whose price is already final. Without
+      // this the price box would silently do nothing on a paid or closed
+      // order, which reads as a bug rather than a rule.
+      const hasPricedInput = itemInputs.some((item) => item.price !== undefined);
+      if (isAdmin && hasPricedInput) {
+        const orderPaymentStatus = String((orderRows[0] as any).payment_status ?? "").toLowerCase();
+        const orderStatusRaw = String(orderRows[0].status);
+        const priceIsFinal =
+          ["Delivered", "Cancelled", "Returned", "Issue"].includes(orderStatusRaw) ||
+          orderPaymentStatus === "paid";
+        if (priceIsFinal) {
+          await connection.rollback();
+          res.status(409).json({
+            success: false,
+            error: orderPaymentStatus === "paid" && orderStatusRaw !== "Delivered"
+              ? "A paid order can no longer have its prices changed"
+              : `A ${orderStatusRaw} order can no longer have its prices changed`,
+          });
+          return;
+        }
       }
 
       const orderStatus: string = orderRows[0].status;
@@ -1914,6 +1943,11 @@ router.patch(
             override_reason: old.override_reason ?? null,
             override_by: old.override_by ?? null,
             override_at: old.override_at ?? null,
+            // A line that already carries an audited price keeps its old
+            // price here; a typed price is applied afterwards, against the
+            // row as it was, so the audit trail records the real "was".
+            price: undefined as number | undefined,
+            price_reason: undefined as string | undefined,
           };
         }
 
@@ -1929,8 +1963,94 @@ router.patch(
           override_reason: null,
           override_by: null,
           override_at: null,
+          // Administrator's typed price (see below). Null for everyone else.
+          price: undefined as number | undefined,
+          price_reason: undefined as string | undefined,
         };
       });
+
+      // ── Administrator typed prices ────────────────────────────────
+      //
+      // The price box sits next to the quantity box in the item editor, so
+      // an administrator sets the price in the same save as the product and
+      // the quantity. The rules are the ones the dedicated negotiated-price
+      // endpoint already enforces (ASE-2026-029): the price may only lower a
+      // line, never raise it above the catalogue, and the catalogue stays in
+      // original_price so the discount remains visible.
+      //
+      // The reference is the row as it was before this save, not the freshly
+      // resolved catalogue value: a line already priced at 300 must not be
+      // re-checked against the new catalogue price and refused for being
+      // above it.
+      const priceChanges: Array<{ itemId: string; name: string; old_price: number; new_price: number }> = [];
+      const staleIndex = itemInputs.findIndex((input) => input.price !== undefined && !input.id);
+      if (isAdmin && staleIndex !== -1) {
+        await connection.rollback();
+        res.status(409).json({
+          success: false,
+          error: "The item list changed since it was loaded. Reopen the order and enter the price again.",
+          details: { index: staleIndex, name: itemInputs[staleIndex]?.name ?? null },
+        });
+        return;
+      }
+
+      if (isAdmin) {
+        for (let index = 0; index < items.length; index += 1) {
+          const input = itemInputs[index];
+          const line = items[index];
+          if (!input || !line || input.price === undefined) continue;
+
+          const previous = oldItemsById.get(String(input.id));
+          const referencePrice = previous
+            ? Number(previous.original_price ?? previous.unit_price)
+            : Number(line.original_price);
+
+          if (input.price > referencePrice) {
+            await connection.rollback();
+            res.status(422).json({
+              success: false,
+              error: `The price for ${line.name} (${line.package_size}) cannot exceed its catalogue price of ${referencePrice}`,
+            });
+            return;
+          }
+
+          const clearing = input.price === referencePrice;
+          line.unit_price = input.price;
+          line.original_price = referencePrice;
+          line.override_reason = clearing
+            ? null
+            : input.price_reason?.trim() || "Price set in item editor";
+          line.override_by = clearing ? null : req.user?.id ?? null;
+          line.override_at = clearing ? null : new Date();
+          priceChanges.push({
+            itemId: String(input.id),
+            name: line.name,
+            old_price: Number(previous?.unit_price ?? referencePrice),
+            new_price: input.price,
+          });
+        }
+      }
+
+      // ── Audit an administrator's typed price ─────────────────────
+      //
+      // Written before the rows are recreated, while the previous notice is
+      // still on disk. The action is the same one the dedicated negotiated-
+      // price endpoint uses, so one audit query finds every discount however
+      // it was applied.
+      for (const change of priceChanges) {
+        await connection.query(
+          `INSERT INTO audit_log
+             (table_name, record_id, order_id, actor, action, old_values, new_values)
+           VALUES ('order_items', ?, ?, ?, 'ORDER_ITEM_PRICE_OVERRIDE', ?, ?)`,
+          [
+            change.itemId,
+            orderId,
+            req.user?.id ?? "system",
+            JSON.stringify({ price: change.old_price, order_total: Number(orderRows[0].total) }),
+            JSON.stringify({ price: change.new_price, source: "item_editor" }),
+          ]
+        );
+      }
 
       // ── Adjust the hold (ASE-2026-017) ────────────────────────────
       //

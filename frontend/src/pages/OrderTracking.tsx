@@ -651,6 +651,7 @@ const OrderTracking: React.FC = () => {
 
   const initializeEditMode = async (order: Order) => {
     setEditingItems(true);
+    setPriceOverrides({});
     setEditedItems(order.items || []);
     
     try {
@@ -705,6 +706,15 @@ const OrderTracking: React.FC = () => {
     
     setSavingItems(true);
     try {
+      const invalidPrice = editedItems.find(item => {
+        const charged = Number(item.unit_price);
+        return item.item_name && item.item_name.trim() !== '' && (!Number.isFinite(charged) || charged <= 0);
+      });
+      if (invalidPrice) {
+        alert(`Enter a price greater than 0 for ${invalidPrice.item_name}.`);
+        return;
+      }
+
       const itemsToSave = editedItems
         .filter(item => item.item_name && item.item_name.trim() !== '')
         .map(item => ({
@@ -714,7 +724,11 @@ const OrderTracking: React.FC = () => {
           product_id: item.product_id ?? undefined,
           name: item.item_name,
           package_size: item.package_size,
-          quantity: Number(item.quantity) || 1
+          quantity: Number(item.quantity) || 1,
+          // Sent only by an administrator and only when the line was priced
+          // away from the catalogue. The server ignores it for every other
+          // role and re-checks it against the catalogue before committing.
+          ...(isAdmin && isLinePriced(item) ? { price: Number(item.unit_price) } : {}),
         }));
 
       const res = await api.patch(`/api/orders/${selectedOrder.id}/items`, { items: itemsToSave });
@@ -803,6 +817,38 @@ const OrderTracking: React.FC = () => {
     }
   };
 
+
+  /**
+   * The price box in the item editor.
+   *
+   * An administrator types the price next to the quantity; everyone else
+   * keeps the catalogue price. The value stored on the line is what will be
+   * charged, and the server re-checks it against the catalogue before it
+   * commits, so this only has to stop the obvious mistakes early.
+   */
+  const setItemPrice = (index: number, raw: string) => {
+    const updated = [...editedItems];
+    const item = updated[index];
+    if (!item) return;
+    const trimmed = raw.trim();
+    updated[index] = {
+      ...item,
+      // An emptied box means "catalogue price", not "free".
+      unit_price: trimmed === '' ? Number(item.original_price ?? item.unit_price) : Number(trimmed),
+    };
+    setEditedItems(updated);
+  };
+
+  /** True when this line was priced away from the catalogue. */
+  const isLinePriced = (item: { unit_price: number; original_price?: number }) => {
+    const catalogue = Number(item.original_price ?? item.unit_price);
+    const charged = Number(item.unit_price);
+    return Number.isFinite(charged) && Math.abs(charged - catalogue) > 0.001;
+  };
+
+  const priceIsFinal = (order: Order) =>
+    ['Delivered', 'Cancelled', 'Returned', 'Issue'].includes(order.status) ||
+    String(order.payment_status).toLowerCase() === 'paid';
 
   /**
    * Classify an order as bulk/franchise, which unlocks the negotiated
@@ -1502,7 +1548,8 @@ const OrderTracking: React.FC = () => {
                         const uniqueProductNames = Array.from(new Set(availableProducts.map(p => p.name)));
 
                         return (
-                        <div key={idx} className="flex gap-2 items-end bg-white p-2 rounded border-[1px] border-[#ddeedd]">
+                        <div key={idx} className="bg-white p-2 rounded border-[1px] border-[#ddeedd]">
+                        <div className="flex gap-2 items-end">
                           <select 
                             value={item.item_name} 
                             onChange={e => {
@@ -1558,8 +1605,24 @@ const OrderTracking: React.FC = () => {
                             min="1" 
                             value={item.quantity} 
                             onChange={e => updateItemQty(idx, parseInt(e.target.value) || 1)}
+                            aria-label="Quantity"
+                            title="Quantity"
                             className="w-16 px-1.5 py-1 border-[1px] border-[#ddeedd] rounded text-[11px] focus:outline-none focus:border-[#2e7d32]"
                           />
+
+                          {isAdmin && (
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              value={Number.isFinite(Number(item.unit_price)) ? Number(item.unit_price) : ''}
+                              onChange={e => setItemPrice(idx, e.target.value)}
+                              disabled={priceIsFinal(selectedOrder)}
+                              aria-label={`Price for ${item.item_name}`}
+                              title={priceIsFinal(selectedOrder) ? 'The price is final on this order' : 'Price for this line (ETB)'}
+                              className={`w-24 px-1.5 py-1 border-[1.5px] rounded text-[11px] focus:outline-none disabled:bg-[#f5f5f5] disabled:text-[#9e9e9e] ${isLinePriced(item) ? 'border-[#f59e0b] bg-[#fffbeb] focus:border-[#b45309]' : 'border-[#ddeedd] focus:border-[#2e7d32]'}`}
+                            />
+                          )}
 
                           <button 
                             onClick={() => removeItem(idx)}
@@ -1567,6 +1630,19 @@ const OrderTracking: React.FC = () => {
                           >
                             <span className="material-symbols-outlined text-[14px]">delete</span>
                           </button>
+                        </div>
+                        {isAdmin && isLinePriced(item) && (
+                          <div className="mt-1 text-[10px] text-[#b45309] font-bold flex items-center gap-1">
+                            <span className="material-symbols-outlined text-[12px]">sell</span>
+                            {Number(item.unit_price).toLocaleString()} ETB · catalogue {Number(item.original_price ?? item.unit_price).toLocaleString()} ETB · saved to the audit log
+                          </div>
+                        )}
+                        {isAdmin && priceIsFinal(selectedOrder) && (
+                          <div className="mt-1 text-[10px] text-[#92400e] flex items-center gap-1">
+                            <span className="material-symbols-outlined text-[12px]">lock</span>
+                            This order is {String(selectedOrder.payment_status).toLowerCase() === 'paid' ? 'paid' : selectedOrder.status.toLowerCase()}, so its prices are final.
+                          </div>
+                        )}
                         </div>
                         );
                       })}
