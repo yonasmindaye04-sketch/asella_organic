@@ -9,7 +9,7 @@
  * See backend/src/lib/orderRouting.ts.
  */
 
-import { describe, it, expect } from "@jest/globals";
+import { describe, it, expect, jest, beforeEach, afterEach } from "@jest/globals";
 import {
   ADDIS_ABABA_MATCHERS,
   classifyOrderDestination,
@@ -267,5 +267,110 @@ describe("routeOrderNotifications", () => {
     );
 
     expect(calls.map((c) => c.channel)).toEqual(["delivery_group"]);
+  });
+});
+
+describe("routeOrderNotifications (default deliveryGroup sender)", () => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+  const originalAdmin = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  const originalGroup = process.env.TELEGRAM_DELIVERY_GROUP_ID;
+
+  const mockFetch = jest.fn() as unknown as jest.MockedFunction<(...args: any[]) => any>;
+
+  const flushPromises = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    (globalThis as any).fetch = mockFetch;
+    process.env.TELEGRAM_BOT_TOKEN = "test-bot-token-for-routing-tests";
+    process.env.TELEGRAM_ADMIN_CHAT_ID = "111";
+    process.env.TELEGRAM_DELIVERY_GROUP_ID = "-100123";
+  });
+
+  afterEach(() => {
+    (globalThis as any).fetch = originalFetch;
+    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env.TELEGRAM_ADMIN_CHAT_ID = originalAdmin;
+    process.env.TELEGRAM_DELIVERY_GROUP_ID = originalGroup;
+  });
+
+  it("does not send an admin alert when the delivery group post succeeds", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { message_id: 500 } }),
+    });
+
+    routeOrderNotifications({
+      id: "ORD-OK",
+      city: "Addis Ababa",
+      order_type: "delivery",
+      items: [],
+    });
+    await flushPromises();
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.chat_id).toBe("-100123");
+  });
+
+  it("sends an admin alert with the formatted failure reason and migrate_to_chat_id when group post fails", async () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: async () => ({
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: group chat was upgraded to a supergroup chat",
+          parameters: { migrate_to_chat_id: -100999888 },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: 501 } }),
+      });
+
+    routeOrderNotifications({
+      id: "ORD-FAIL",
+      customer_name: "Rahel",
+      city: "Addis Ababa",
+      location: "6 kilo",
+      order_type: "delivery",
+      items: [{ name: "Kerebe Oil", package_size: "30ml", quantity: 1, unit_price: 1500 }],
+      total: 1500,
+    });
+    await flushPromises();
+    errorSpy.mockRestore();
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const alertBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(alertBody.chat_id).toBe("111");
+    expect(alertBody.text).toContain("Delivery Group Message Failed");
+    expect(alertBody.text).toContain("HTTP 400");
+    expect(alertBody.text).toContain("upgraded to a supergroup chat");
+    expect(alertBody.text).toContain("migrate\\_to\\_chat\\_id: -100999888");
+    expect(alertBody.text).toContain("Delivery group broadcast failed after retries");
+  });
+
+  it("does not send a failure alert when TELEGRAM_DELIVERY_GROUP_ID is blank or whitespace", async () => {
+    process.env.TELEGRAM_DELIVERY_GROUP_ID = "   ";
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    routeOrderNotifications({
+      id: "ORD-NO-GROUP",
+      city: "Addis Ababa",
+      order_type: "delivery",
+      items: [],
+    });
+    await flushPromises();
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
