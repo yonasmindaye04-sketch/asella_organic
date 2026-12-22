@@ -1972,14 +1972,15 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
 
       total = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
 
+      const isPickup = fields.order_type === "pickup";
       const customerId = crypto.randomUUID();
       await connection.query(
         `INSERT INTO customers (id, phone, name, city, location, gender, age_group, telegram_chat_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            name = VALUES(name),
-           city = VALUES(city),
-           location = VALUES(location),
+           city = ${isPickup ? "COALESCE(NULLIF(city, ''), VALUES(city))" : "VALUES(city)"},
+           location = ${isPickup ? "COALESCE(NULLIF(location, ''), VALUES(location))" : "VALUES(location)"},
            telegram_chat_id = COALESCE(VALUES(telegram_chat_id), telegram_chat_id),
            updated_at = NOW()`,
         [
@@ -2053,12 +2054,15 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
     routeOrderNotifications({ id: orderId, ...fields, total, items });
 
     // In-app notification for the bell in the Mini App header.
+    const isPickup = fields.order_type === "pickup";
     void recordCustomerNotification({
       chatId: verifiedChatId,
       orderId,
       type: "order_created",
       title: "Order received",
-      body: `Order ${orderId} for ETB ${total.toLocaleString()} is being prepared.`,
+      body: isPickup
+        ? `Order ${orderId} for ETB ${total.toLocaleString()} is registered for store pickup. Drop by anytime to collect it.`
+        : `Order ${orderId} for ETB ${total.toLocaleString()} is being prepared.`,
     });
 
     // Direct Telegram Receipt Message to Customer
@@ -2072,15 +2076,17 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
         `*Order ID:* ${orderId}`,
         `*Customer:* ${fields.customer_name}`,
         `*Phone:* ${fields.phone}`,
-        `*Location:* ${fields.location}, ${fields.city}`,
-        `*Delivery Type:* ${fields.order_type === "delivery" ? "Delivery" : "Store Pickup"}`,
+        `*Location:* ${isPickup ? "Store Pickup (Addis Ababa)" : `${fields.location}, ${fields.city}`}`,
+        `*Order Type:* ${isPickup ? "Store Pickup" : "Delivery"}`,
         ``,
         `*Items Ordered:*`,
         itemsText,
         ``,
         `*Total:* ETB ${total.toLocaleString()}`,
         `----------------------------------`,
-        `Thank you for choosing Asella Organic. You will receive real-time updates directly in this chat as your order is prepared and delivered.`,
+        isPickup
+          ? `Thank you for choosing Asella Organic. Your pickup order is registered — you can collect it anytime during opening hours.`
+          : `Thank you for choosing Asella Organic. You will receive real-time updates directly in this chat as your order is prepared and delivered.`,
       ].join("\n");
 
       void sendSimpleMessage(verifiedChatId, receipt);

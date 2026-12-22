@@ -157,6 +157,7 @@ export const TelegramStore: React.FC = () => {
     customerName: '',
     phone: '+251',
     city: 'Addis Ababa',
+    orderType: 'delivery',
     location: '',
     notes: '',
   });
@@ -282,7 +283,7 @@ export const TelegramStore: React.FC = () => {
       ...prev,
       customerName: prev.customerName || fromTelegram || fromProfile,
       phone: phone && prev.phone === '+251' ? phone : prev.phone,
-      city: city && prev.city === 'Addis Ababa' ? city : prev.city,
+      city: prev.orderType === 'delivery' && city && prev.city === 'Addis Ababa' ? city : prev.city,
       location: prev.location || location || '',
     }));
   }, [user, profile.data]);
@@ -383,7 +384,8 @@ export const TelegramStore: React.FC = () => {
       haptic.notification('error');
       return;
     }
-    if (form.location.trim().length < 2) {
+    const isPickup = form.orderType === 'pickup';
+    if (!isPickup && form.location.trim().length < 2) {
       setOrderError('Please provide your delivery address or area');
       haptic.notification('error');
       return;
@@ -394,6 +396,9 @@ export const TelegramStore: React.FC = () => {
       return;
     }
 
+    const effectiveCity = isPickup ? 'Addis Ababa' : form.city.trim();
+    const effectiveLocation = isPickup ? 'Store Pickup' : form.location.trim();
+
     setSubmittingOrder(true);
     setOrderError(null);
     mainButton.setLoading(true);
@@ -402,9 +407,9 @@ export const TelegramStore: React.FC = () => {
       const result = await placeOrder(initData, {
         customer_name: form.customerName.trim(),
         phone: form.phone.trim(),
-        city: form.city.trim(),
-        location: form.location.trim(),
-        order_type: 'delivery',
+        city: effectiveCity,
+        location: effectiveLocation,
+        order_type: form.orderType,
         notes: form.notes.trim() || undefined,
         referral_code: referralCode.trim() || undefined,
         items: cart.cart.map((item) => ({
@@ -423,8 +428,9 @@ export const TelegramStore: React.FC = () => {
         total: result.total,
         customerName: form.customerName.trim(),
         phone: form.phone.trim(),
-        city: form.city.trim(),
-        location: form.location.trim(),
+        city: effectiveCity,
+        location: effectiveLocation,
+        orderType: form.orderType,
         items: [...cart.cart],
       });
 

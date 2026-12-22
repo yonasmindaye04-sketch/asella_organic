@@ -122,7 +122,7 @@ export interface PlaceOrderPayload {
   phone: string;
   city: string;
   location: string;
-  order_type: 'delivery';
+  order_type: 'delivery' | 'pickup';
   notes?: string;
   referral_code?: string;
   items: PlaceOrderItem[];

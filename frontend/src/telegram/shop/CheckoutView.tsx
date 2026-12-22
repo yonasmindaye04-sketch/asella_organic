@@ -10,6 +10,7 @@ export interface CheckoutFormState {
   customerName: string;
   phone: string;
   city: string;
+  orderType: 'delivery' | 'pickup';
   location: string;
   notes: string;
 }
@@ -39,12 +40,15 @@ export function CheckoutView({
   error,
   onSubmit,
 }: CheckoutViewProps) {
-  const { t } = useMiniAppI18n(); 
+  const { t } = useMiniAppI18n();
+  const isPickup = form.orderType === 'pickup';
   return (
     <div className="rounded-xl border border-line bg-panel p-4 shadow-sm">
-      <h1 className="mb-1 font-heading text-base font-bold text-ink">{t('checkout.title')}</h1>
+      <h1 className="mb-1 font-heading text-base font-bold text-ink">
+        {isPickup ? t('checkout.title.pickup') : t('checkout.title')}
+      </h1>
       <p className="mb-4 text-xs text-muted">
-        Enter your details. Payment is confirmed upon delivery via Telebirr, CBE, or Cash.
+        {isPickup ? t('checkout.subtitle.pickup') : t('checkout.subtitle')}
       </p>
 
       {error && (
@@ -98,9 +102,10 @@ export function CheckoutView({
             </label>
             <select
               id="tma-checkout-city"
-              value={form.city}
+              value={isPickup ? 'Addis Ababa' : form.city}
+              disabled={isPickup}
               onChange={(event) => onChange({ ...form, city: event.target.value })}
-              className="w-full rounded-lg border border-line bg-cream px-2.5 py-2 text-xs focus:border-brand-700 focus:outline-none"
+              className="w-full rounded-lg border border-line bg-cream px-2.5 py-2 text-xs focus:border-brand-700 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
             >
               {CITY_OPTIONS.map((city) => (
                 <option key={city.key} value={city.value}>
@@ -111,26 +116,50 @@ export function CheckoutView({
           </div>
 
           <div>
-            <span className="mb-1 block text-xs font-semibold text-ink2">{t('checkout.orderType')}</span>
-            <div className="py-2 text-xs font-medium text-ink">{t('checkout.orderTypeValue')}</div>
+            <label htmlFor="tma-checkout-order-type" className="mb-1 block text-xs font-semibold text-ink2">
+              {t('checkout.orderType')}
+            </label>
+            <select
+              id="tma-checkout-order-type"
+              value={form.orderType}
+              onChange={(event) => {
+                const orderType = event.target.value as 'delivery' | 'pickup';
+                onChange({
+                  ...form,
+                  orderType,
+                  ...(orderType === 'pickup' ? { city: 'Addis Ababa' } : {}),
+                });
+              }}
+              className="w-full rounded-lg border border-line bg-cream px-2.5 py-2 text-xs focus:border-brand-700 focus:outline-none"
+            >
+              <option value="delivery">{t('checkout.orderType.delivery')}</option>
+              <option value="pickup">{t('checkout.orderType.pickup')}</option>
+            </select>
           </div>
         </div>
 
-        <div>
-          <label htmlFor="tma-location" className="mb-1 block text-xs font-semibold text-ink2">
-            Specific Delivery Area / Landmark *
-          </label>
-          <input
-            id="tma-location"
-            type="text"
-            required
-            minLength={2}
-            value={form.location}
-            onChange={(event) => onChange({ ...form, location: event.target.value })}
-            placeholder={t('checkout.locationPlaceholder')}
-            className="w-full rounded-lg border border-line bg-cream px-3 py-2 text-xs focus:border-brand-700 focus:outline-none focus:ring-1 focus:ring-brand-700"
-          />
-        </div>
+        {isPickup ? (
+          <div className="rounded-lg border border-line bg-cream p-3 text-xs text-ink2">
+            <p className="mb-0.5 font-semibold text-ink">{t('checkout.orderType.pickup')}</p>
+            <p className="leading-relaxed text-muted">{t('checkout.pickupInfo')}</p>
+          </div>
+        ) : (
+          <div>
+            <label htmlFor="tma-location" className="mb-1 block text-xs font-semibold text-ink2">
+              Specific Delivery Area / Landmark *
+            </label>
+            <input
+              id="tma-location"
+              type="text"
+              required
+              minLength={2}
+              value={form.location}
+              onChange={(event) => onChange({ ...form, location: event.target.value })}
+              placeholder={t('checkout.locationPlaceholder')}
+              className="w-full rounded-lg border border-line bg-cream px-3 py-2 text-xs focus:border-brand-700 focus:outline-none focus:ring-1 focus:ring-brand-700"
+            />
+          </div>
+        )}
 
         <div>
           <label htmlFor="tma-notes" className="mb-1 block text-xs font-semibold text-ink2">
@@ -142,7 +171,7 @@ export function CheckoutView({
             maxLength={500}
             value={form.notes}
             onChange={(event) => onChange({ ...form, notes: event.target.value })}
-            placeholder={t('checkout.notesPlaceholder')}
+            placeholder={isPickup ? t('checkout.notesPlaceholder.pickup') : t('checkout.notesPlaceholder')}
             className="w-full rounded-lg border border-line bg-cream px-3 py-1.5 text-xs focus:border-brand-700 focus:outline-none focus:ring-1 focus:ring-brand-700"
           />
         </div>

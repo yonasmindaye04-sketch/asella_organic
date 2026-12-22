@@ -18,7 +18,8 @@ export function ConfirmationView({
   onTrackOrder,
   onContinueShopping,
 }: ConfirmationViewProps) {
-  const { t } = useMiniAppI18n(); 
+  const { t } = useMiniAppI18n();
+  const isPickup = confirmation.orderType === 'pickup';
   return (
     <div className="rounded-xl border border-line bg-panel p-5 text-center shadow-sm">
       <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-brand-100 font-heading text-lg font-bold text-brand-800">
@@ -39,16 +40,19 @@ export function ConfirmationView({
           <dd className="font-mono font-bold text-brand-900">{formatEtb(confirmation.total)}</dd>
         </div>
         <div className="flex justify-between">
-          <dt className="text-muted">{t('confirm.destination')}</dt>
+          <dt className="text-muted">
+            {isPickup ? t('confirm.pickupLabel') : t('confirm.destination')}
+          </dt>
           <dd className="text-ink">
-            {confirmation.location}, {confirmation.city}
+            {isPickup
+              ? t('confirm.pickupValue')
+              : `${confirmation.location}, ${confirmation.city}`}
           </dd>
         </div>
       </dl>
 
       <p className="mb-4 text-xs leading-relaxed text-muted">
-        We have dispatched your order details to our delivery team and sent an official receipt to
-        your Telegram chat.
+        {isPickup ? t('confirm.note.pickup') : t('confirm.note')}
       </p>
 
       <div className="space-y-2">
@@ -78,6 +82,7 @@ export interface OrderDetailViewProps {
 
 export function OrderDetailView({ order, onBack }: OrderDetailViewProps) {
   const tone = orderStatusTone(order.status);
+  const isPickup = (order.order_type || '').toLowerCase().includes('pickup');
 
   const { t } = useMiniAppI18n(); 
   return (
@@ -121,9 +126,17 @@ export function OrderDetailView({ order, onBack }: OrderDetailViewProps) {
 
       <dl className="mt-3 space-y-1 rounded-lg border border-line bg-cream p-3 text-xs">
         <div className="flex justify-between">
-          <dt className="text-muted">{t('confirm.destination')}</dt>
+          <dt className="text-muted">{t('checkout.orderType')}</dt>
           <dd className="text-right text-ink">
-            {order.location}, {order.city}
+            {isPickup ? t('checkout.orderType.pickup') : t('checkout.orderType.delivery')}
+          </dd>
+        </div>
+        <div className="flex justify-between">
+          <dt className="text-muted">
+            {isPickup ? t('confirm.pickupLabel') : t('confirm.destination')}
+          </dt>
+          <dd className="text-right text-ink">
+            {isPickup ? t('confirm.pickupValue') : `${order.location}, ${order.city}`}
           </dd>
         </div>
         <div className="flex justify-between">

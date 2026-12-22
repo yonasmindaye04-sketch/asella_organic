@@ -19,6 +19,7 @@ export interface OrderConfirmation {
   phone: string;
   city: string;
   location: string;
+  orderType: 'delivery' | 'pickup';
   items: CartItem[];
 }
 
