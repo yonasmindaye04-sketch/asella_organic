@@ -37,7 +37,7 @@
 import {
   sendAdminOrderAlert,
   sendOrderToAdmin,
-  sendToDeliveryGroup,
+  sendToDeliveryGroupWithResult,
 } from "./telegram.js";
 
 /**
@@ -318,21 +318,40 @@ export interface OrderNotificationSenders {
 
 const defaultSenders: OrderNotificationSenders = {
   deliveryGroup(order) {
-    void sendToDeliveryGroup(order).then((messageId) => {
-      if (messageId !== null) return;
+    void sendToDeliveryGroupWithResult(order).then((outcome) => {
+      if (outcome.ok && outcome.messageId !== null) return;
+
+      const parts: string[] = [];
+      if (outcome.errorCode !== undefined) parts.push(`HTTP ${outcome.errorCode}`);
+      if (outcome.description) parts.push(outcome.description);
+      if (outcome.migrateToChatId !== undefined) {
+        parts.push(`migrate_to_chat_id: ${outcome.migrateToChatId}`);
+      }
+      const failureReason = parts.join(" — ") || "Unknown Telegram error";
 
       // An order nobody announced is an order nobody delivers. The group
       // post can fail for reasons the caller cannot see (the bot was
       // removed from the group, Telegram rate-limited it, the network
       // blipped). The admin chat is the one channel that always exists,
-      // so the order goes there with a label that says what happened
-      // instead of disappearing.
+      // so the order goes there with the exact reason instead of
+      // disappearing silently.
       console.error("[orderRouting] could not post the order to the delivery group", {
         orderId: order.id,
+        errorCode: outcome.errorCode,
+        reason: outcome.description,
+        migrateToChatId: outcome.migrateToChatId,
       });
-      if (process.env.TELEGRAM_DELIVERY_GROUP_ID) {
-        void sendAdminOrderAlert(order, "Delivery Group Message Failed");
+      if (process.env.TELEGRAM_DELIVERY_GROUP_ID?.trim()) {
+        void sendAdminOrderAlert(order, "Delivery Group Message Failed", {
+          failureReason,
+          footerNote: "Delivery group broadcast failed after retries — please assign manually.",
+        });
       }
+    }).catch((err) => {
+      console.error("[orderRouting] deliveryGroup notification handler failed", {
+        orderId: order.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
   },
   adminAlert(order, label) {

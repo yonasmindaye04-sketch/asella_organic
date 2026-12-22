@@ -68,7 +68,9 @@ import {
   formatPrivateDeliveryMessage,
   sendWithButtons,
   sendOrderToAdmin,
+  sendAdminOrderAlert,
   sendToDeliveryGroup,
+  sendToDeliveryGroupWithResult,
   sendDetailsToAssignedDriver,
   sendDetailsToGroupAsReply,
   sendTelegramToCustomer,
@@ -355,6 +357,311 @@ describe("sendToDeliveryGroup", () => {
     });
     const result = await sendToDeliveryGroup({ id: "ORD-1" });
     expect(result).toBeNull();
+  });
+});
+
+describe("sendToDeliveryGroupWithResult", () => {
+  it("trims TELEGRAM_DELIVERY_GROUP_ID before calling Telegram", async () => {
+    process.env.TELEGRAM_DELIVERY_GROUP_ID = "  -100123  ";
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-TRIM", items: [] });
+    expect(outcome).toEqual({ ok: true, messageId: 12345 });
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.chat_id).toBe("-100123");
+  });
+
+  it("returns Telegram error_code, description, and migrate_to_chat_id on failure", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 400,
+      json: async () => ({
+        ok: false,
+        error_code: 400,
+        description: "Bad Request: group chat was upgraded to a supergroup chat",
+        parameters: { migrate_to_chat_id: -100999888 },
+      }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-MIGRATE", items: [] });
+    expect(outcome).toEqual({
+      ok: false,
+      messageId: null,
+      errorCode: 400,
+      description: "Bad Request: group chat was upgraded to a supergroup chat",
+      migrateToChatId: -100999888,
+    });
+  });
+
+  it("retries transient network failures and succeeds", async () => {
+    mockFetch.mockRejectedValueOnce(new Error("ECONNRESET"));
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, result: { message_id: 777 } }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-RETRY", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(outcome).toEqual({ ok: true, messageId: 777 });
+  });
+
+  it("retries non-JSON 502 responses and returns an error after exhausting retries", async () => {
+    mockFetch.mockResolvedValue({
+      ok: false, status: 502,
+      json: async () => { throw new SyntaxError("Unexpected token <"); },
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-502", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.errorCode).toBe(502);
+    expect(outcome.description).toContain("Non-JSON response");
+  });
+
+  it("retries 429 rate limits and succeeds on the next attempt", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false, status: 429,
+      json: async () => ({
+        ok: false,
+        error_code: 429,
+        description: "Too Many Requests: retry after 12",
+        parameters: { retry_after: 12 },
+      }),
+    });
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, result: { message_id: 888 } }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-429", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(outcome).toEqual({ ok: true, messageId: 888 });
+  });
+
+  it("returns network error details after exhausting retries", async () => {
+    mockFetch.mockRejectedValue(new Error("socket hang up"));
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-NET", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(outcome).toEqual({
+      ok: false,
+      messageId: null,
+      errorCode: 0,
+      description: "Network error: socket hang up",
+    });
+  });
+
+  it("redacts TELEGRAM_BOT_TOKEN from network error descriptions and logs", async () => {
+    const secretToken = "123456789:ABCDEF_super_secret_token_value";
+    process.env.TELEGRAM_BOT_TOKEN = secretToken;
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockFetch.mockRejectedValue(
+      new Error(`request to https://api.telegram.org/bot${secretToken}/sendMessage failed`)
+    );
+
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-LEAK", items: [] });
+    const logged = errorSpy.mock.calls.flat().map(String).join(" ");
+    errorSpy.mockRestore();
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.description).not.toContain(secretToken);
+    expect(outcome.description).toContain("/bot[REDACTED]");
+    expect(logged).not.toContain(secretToken);
+  });
+
+  it("returns a clear failure without calling fetch when TELEGRAM_BOT_TOKEN is blank or whitespace", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "   ";
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-NOTOK", items: [] });
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(outcome.ok).toBe(false);
+    expect(outcome.messageId).toBeNull();
+    expect(outcome.description).toContain("TELEGRAM_BOT_TOKEN");
+  });
+
+  it("retries JSON 5xx errors and succeeds", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false, status: 503,
+      json: async () => ({
+        ok: false,
+        error_code: 503,
+        description: "Service Unavailable",
+      }),
+    });
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, result: { message_id: 901 } }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-503", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(outcome).toEqual({ ok: true, messageId: 901 });
+  });
+
+  it("stops retrying JSON 500 errors after exhausting retries", async () => {
+    mockFetch.mockResolvedValue({
+      ok: false, status: 500,
+      json: async () => ({
+        ok: false,
+        error_code: 500,
+        description: "Internal Server Error",
+      }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-500", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(outcome).toEqual({
+      ok: false,
+      messageId: null,
+      errorCode: 500,
+      description: "Internal Server Error",
+    });
+  });
+
+  it("stops retrying 429 rate limits after 3 attempts and handles invalid retry_after", async () => {
+    mockFetch.mockResolvedValue({
+      ok: false, status: 429,
+      json: async () => ({
+        ok: false,
+        error_code: 429,
+        description: "Too Many Requests",
+        parameters: { retry_after: Number.NaN },
+      }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-429-EXHAUST", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(outcome).toEqual({
+      ok: false,
+      messageId: null,
+      errorCode: 429,
+      description: "Too Many Requests",
+    });
+  });
+
+  it("does not retry non-JSON 400 client errors", async () => {
+    mockFetch.mockResolvedValue({
+      ok: false, status: 400,
+      json: async () => { throw new SyntaxError("Unexpected token <"); },
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-400-RAW", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.errorCode).toBe(400);
+    expect(outcome.description).toContain("Non-JSON response");
+  });
+
+  it("retries TimeoutError failures and formats a clear timeout message", async () => {
+    const timeoutErr = new Error("aborted");
+    timeoutErr.name = "TimeoutError";
+    mockFetch.mockRejectedValue(timeoutErr);
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-TIMEOUT", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(outcome).toEqual({
+      ok: false,
+      messageId: null,
+      errorCode: 0,
+      description: "Network error: Request timed out after 10000ms",
+    });
+  });
+
+  it("retries entity parse errors as plain text without parse_mode and succeeds", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false, status: 400,
+      json: async () => ({
+        ok: false,
+        error_code: 400,
+        description: "Bad Request: can't parse entities: Can't find end of the entity",
+      }),
+    });
+    mockFetch.mockResolvedValueOnce({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, result: { message_id: 902 } }),
+    });
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-PARSE-OK", items: [] });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const retryBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(retryBody.parse_mode).toBeUndefined();
+    expect(outcome).toEqual({ ok: true, messageId: 902 });
+  });
+
+  it("handles a failed plain-text fallback retry without crashing or leaking the token", async () => {
+    const secretToken = "987654321:XYZ_fallback_secret_token";
+    process.env.TELEGRAM_BOT_TOKEN = secretToken;
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockFetch.mockResolvedValueOnce({
+      ok: false, status: 400,
+      json: async () => ({
+        ok: false,
+        error_code: 400,
+        description: "Bad Request: can't parse entities",
+      }),
+    });
+    mockFetch.mockRejectedValueOnce(
+      new Error(`fetch failed for https://api.telegram.org/bot${secretToken}/sendMessage`)
+    );
+
+    const outcome = await sendToDeliveryGroupWithResult({ id: "ORD-PARSE-FAIL", items: [] });
+    const logged = errorSpy.mock.calls.flat().map(String).join(" ");
+    errorSpy.mockRestore();
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.errorCode).toBe(400);
+    expect(logged).not.toContain(secretToken);
+  });
+
+  it("keeps accept/reject callback_data within Telegram's 64-byte limit for standard order IDs", async () => {
+    const orderId = "ORD-20261215-76CAEC0A38753162";
+    await sendToDeliveryGroupWithResult({ id: orderId, items: [] });
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    const [acceptBtn, rejectBtn] = body.reply_markup.inline_keyboard[0];
+    expect(Buffer.byteLength(acceptBtn.callback_data, "utf8")).toBeLessThanOrEqual(64);
+    expect(Buffer.byteLength(rejectBtn.callback_data, "utf8")).toBeLessThanOrEqual(64);
+  });
+});
+
+describe("sendAdminOrderAlert", () => {
+  it("includes failureReason, custom footerNote, and escapes Markdown in user fields", async () => {
+    await sendAdminOrderAlert(
+      {
+        id: "ORD-FAIL-1",
+        customer_name: "Rahel_Test",
+        phone: "+251900000000",
+        city: "Addis Ababa",
+        location: "6 kilo *main*",
+        order_type: "delivery",
+        total: 1500,
+        notes: "POS_note [test]",
+        items: [{ name: "Kerebe_Oil", package_size: "30ml", quantity: 1, unit_price: 1500 }],
+      },
+      "Delivery Group Message Failed",
+      {
+        failureReason: "HTTP 429 — Too Many Requests: retry_after 12",
+        footerNote: "Delivery group broadcast failed after retries — please assign manually.",
+      }
+    );
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.chat_id).toBe("111");
+    expect(body.text).toContain("*Reason:* HTTP 429 — Too Many Requests: retry\\_after 12");
+    expect(body.text).toContain("Rahel\\_Test");
+    expect(body.text).toContain("6 kilo \\*main\\*");
+    expect(body.text).toContain("POS\\_note \\[test]");
+    expect(body.text).toContain("Delivery group broadcast failed after retries — please assign manually.");
+  });
+
+  it("prevents entity breakout from backticks and backslashes in order fields", async () => {
+    await sendAdminOrderAlert(
+      {
+        id: "ORD`BREAKOUT",
+        customer_name: "Alice\\Bob",
+        notes: "line _x_ *y* [z]",
+        items: [],
+      },
+      "Delivery Group Message Failed",
+      { failureReason: "bad `reason` \\ _err_" }
+    );
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.text).toContain("`ORD'BREAKOUT`");
+    expect(body.text).toContain("Alice\\\\Bob");
+    expect(body.text).toContain("bad \\`reason\\` \\\\ \\_err\\_");
+  });
+
+  it("skips sending when TELEGRAM_ADMIN_CHAT_ID is blank or whitespace", async () => {
+    process.env.TELEGRAM_ADMIN_CHAT_ID = "   ";
+    await sendAdminOrderAlert({ id: "ORD-NO-ADMIN" }, "Delivery Group Message Failed");
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
 

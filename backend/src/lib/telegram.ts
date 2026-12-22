@@ -6,8 +6,38 @@ import pool from "../config/db.js";
 import crypto from "crypto";
 
 // ─── Low-level API caller ─────────────────────────────────────────────────
+const TG_REQUEST_TIMEOUT_MS = 10_000;
+const TG_MAX_RETRIES = 2;
+const TG_MAX_RETRY_AFTER_SECONDS = 35;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRetryDelayMs(attempt: number): number {
+  if (process.env.NODE_ENV === "test") return 0;
+  return 1000 * (attempt + 1);
+}
+
+function redactTelegramSecrets(text: string): string {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  let safe = text.replace(/\/bot[^/\s?#]+/gi, "/bot[REDACTED]");
+  if (token) {
+    safe = safe.split(token).join("[REDACTED]");
+  }
+  return safe;
+}
+
+async function parseJsonSafe(res: Response): Promise<{ ok: true; data: any } | { ok: false }> {
+  try {
+    return { ok: true, data: await res.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function tg(method: string, body: Record<string, unknown>, attempt = 0): Promise<any> {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!token) {
     console.error("[telegram] Missing TELEGRAM_BOT_TOKEN env var.");
     return null;
@@ -17,46 +47,101 @@ async function tg(method: string, body: Record<string, unknown>, attempt = 0): P
       method:  "POST",
       headers: { "Content-Type": "application/json" },
       body:    JSON.stringify(body),
+      signal:  AbortSignal.timeout(TG_REQUEST_TIMEOUT_MS),
     });
-    const data = await res.json();
-    if (!data.ok) {
-      console.error(`[telegram] ${method} error:`, data.description);
 
-      // Telegram rate-limits a group to roughly 20 messages a minute. A
-      // batch of orders used to lose its announcements here: the send
-      // failed, nothing retried it, and the drivers never saw the order.
-      // Wait the requested time and try once more.
-      if (attempt < 2 && (data.error_code === 429 || data.parameters?.retry_after)) {
-        const seconds = Math.min(Number(data.parameters?.retry_after ?? 1), 5);
-        console.warn(`[telegram] ${method} rate-limited, retrying in ${seconds}s`);
-        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    const parsed = await parseJsonSafe(res);
+    if (!parsed.ok) {
+      const status = typeof res.status === "number" ? res.status : 0;
+      const errMsg = `Non-JSON response from Telegram (HTTP ${status || "unknown"})`;
+      console.error(`[telegram] ${method} ${errMsg}`);
+      if (attempt < TG_MAX_RETRIES && (status === 0 || status === 429 || status >= 500)) {
+        const waitMs = getRetryDelayMs(attempt);
+        console.warn(`[telegram] ${method} retrying after non-JSON response in ${waitMs}ms (attempt ${attempt + 1}/${TG_MAX_RETRIES})`);
+        if (waitMs > 0) await sleep(waitMs);
+        return tg(method, body, attempt + 1);
+      }
+      return { ok: false, error_code: status || undefined, description: errMsg };
+    }
+
+    const data = parsed.data;
+    if (!data?.ok) {
+      const errorCode = Number(data?.error_code ?? 0) || undefined;
+      const description = String(data?.description ?? "Unknown Telegram error");
+      const migrateToChatId = data?.parameters?.migrate_to_chat_id;
+      console.error(
+        `[telegram] ${method} error${errorCode ? ` (${errorCode})` : ""}: ${description}`,
+        migrateToChatId ? { migrate_to_chat_id: migrateToChatId } : ""
+      );
+
+      // Telegram rate-limits a group to roughly 20 messages a minute (much
+      // tighter than private admin DMs). Respect retry_after up to 35s so a
+      // longer window does not fail both retries early.
+      if (attempt < TG_MAX_RETRIES && (errorCode === 429 || data?.parameters?.retry_after)) {
+        const retryAfterSec = Number(data?.parameters?.retry_after ?? 1);
+        const seconds = Number.isFinite(retryAfterSec)
+          ? Math.min(Math.max(retryAfterSec, 1), TG_MAX_RETRY_AFTER_SECONDS)
+          : 1;
+        const waitMs = process.env.NODE_ENV === "test" ? 0 : seconds * 1000;
+        console.warn(`[telegram] ${method} rate-limited, retrying in ${seconds}s (attempt ${attempt + 1}/${TG_MAX_RETRIES})`);
+        if (waitMs > 0) await sleep(waitMs);
+        return tg(method, body, attempt + 1);
+      }
+
+      // Retry transient Telegram 5xx errors with short backoff.
+      if (attempt < TG_MAX_RETRIES && errorCode && errorCode >= 500) {
+        const waitMs = getRetryDelayMs(attempt);
+        console.warn(`[telegram] ${method} server error (${errorCode}), retrying in ${waitMs}ms (attempt ${attempt + 1}/${TG_MAX_RETRIES})`);
+        if (waitMs > 0) await sleep(waitMs);
         return tg(method, body, attempt + 1);
       }
 
       if (
-        data.description &&
-        data.description.toLowerCase().includes("can't parse entities") &&
+        description.toLowerCase().includes("can't parse entities") &&
         body.parse_mode
       ) {
-        console.warn(`[telegram] ${method} entity parse failed (${data.description}), retrying without parse_mode as plain text...`);
+        console.warn(`[telegram] ${method} entity parse failed (${description}), retrying without parse_mode as plain text...`);
         const fallbackBody = { ...body };
         delete fallbackBody.parse_mode;
-        const retryRes = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-          method:  "POST",
-          headers: { "Content-Type": "application/json" },
-          body:    JSON.stringify(fallbackBody),
-        });
-        const retryData = await retryRes.json();
-        if (retryData.ok) {
-          console.log(`[telegram] ${method} plain text retry succeeded`);
-          return retryData;
+        try {
+          const retryRes = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+            method:  "POST",
+            headers: { "Content-Type": "application/json" },
+            body:    JSON.stringify(fallbackBody),
+            signal:  AbortSignal.timeout(TG_REQUEST_TIMEOUT_MS),
+          });
+          const retryParsed = await parseJsonSafe(retryRes);
+          if (retryParsed.ok && retryParsed.data?.ok) {
+            console.log(`[telegram] ${method} plain text retry succeeded`);
+            return retryParsed.data;
+          }
+          console.error(
+            `[telegram] ${method} plain text retry failed:`,
+            redactTelegramSecrets(
+              retryParsed.ok ? String(retryParsed.data?.description ?? "Unknown error") : `HTTP ${retryRes.status}`
+            )
+          );
+        } catch (retryErr: any) {
+          console.error(
+            `[telegram] ${method} plain text retry network failed:`,
+            redactTelegramSecrets(String(retryErr?.message || retryErr))
+          );
         }
       }
     }
     return data;
-  } catch (err) {
-    console.error(`[telegram] ${method} network failed:`, err);
-    return null;
+  } catch (err: any) {
+    const rawMsg = err?.name === "TimeoutError"
+      ? `Request timed out after ${TG_REQUEST_TIMEOUT_MS}ms`
+      : String(err?.cause?.code || err?.code || err?.message || err);
+    const errMsg = redactTelegramSecrets(rawMsg);
+    console.error(`[telegram] ${method} network failed (attempt ${attempt}): ${errMsg}`);
+    if (attempt < TG_MAX_RETRIES) {
+      const waitMs = getRetryDelayMs(attempt);
+      if (waitMs > 0) await sleep(waitMs);
+      return tg(method, body, attempt + 1);
+    }
+    return { ok: false, error_code: 0, description: `Network error: ${errMsg}` };
   }
 }
 
@@ -402,11 +487,19 @@ export async function sendOrderToAdmin(order: Record<string, unknown>): Promise<
  * Send full order details to the admin chat for orders that require
  * manual handling: non-Addis-Ababa (other regions) orders and abroad orders.
  */
+export interface AdminOrderAlertOptions {
+  /** Exact failure reason (e.g. Telegram error code + description) when alerting on a failed send. */
+  failureReason?: string;
+  /** Override the default footer line when the alert is not a regional/manual-routing notice. */
+  footerNote?: string;
+}
+
 export async function sendAdminOrderAlert(
   order: Record<string, unknown>,
-  label = "Other Region Order"
+  label = "Other Region Order",
+  options: AdminOrderAlertOptions = {}
 ): Promise<void> {
-  const chatId = process.env.TELEGRAM_ADMIN_CHAT_ID;
+  const chatId = process.env.TELEGRAM_ADMIN_CHAT_ID?.trim();
   if (!chatId) return;
 
   const items: any[] = Array.isArray(order.items) ? order.items : [];
@@ -414,8 +507,8 @@ export async function sendAdminOrderAlert(
     ? items
         .map(
           (i: any) =>
-            `• ${i.name || i.item_name || "Item"} ` +
-            `[${i.package_size || i.size || "Std"}] × ${i.quantity ?? 1} — ETB ${i.unit_price ?? 0}`
+            `• ${escapeMarkdown(String(i.name || i.item_name || "Item"))} ` +
+            `[${escapeMarkdown(String(i.package_size || i.size || "Std"))}] × ${i.quantity ?? 1} — ETB ${i.unit_price ?? 0}`
         )
         .join("\n")
     : "No items listed";
@@ -425,31 +518,41 @@ export async function sendAdminOrderAlert(
   });
 
   const isBulk = (order.notes as string | undefined)?.includes("Franchise Type:");
+  const footer =
+    options.footerNote ??
+    "This order requires manual processing — not routed to delivery group.";
 
-  const text = [
-    ` *[ALERT] ${label} — Asella Organic*`,
+  const lines = [
+    ` *[ALERT] ${escapeMarkdown(label)} — Asella Organic*`,
     `━━━━━━━━━━━━━━━━━━`,
     ` *Order ID:* \`${escapeCodeSpan(String(order.id ?? "N/A"))}\``,
-    ` *Customer:* ${order.customer_name ?? "N/A"}`,
-    ` *Phone:* ${order.phone ?? "N/A"}`,
-    ` *City / Region:* ${order.city ?? "N/A"}`,
-    ` *Location:* ${order.location ?? "N/A"}`,
-    ` *Order Type:* ${order.order_type ?? "N/A"}${isBulk ? " *(Bulk/Franchise)*" : ""}`,
+    ` *Customer:* ${escapeMarkdown(String(order.customer_name ?? "N/A"))}`,
+    ` *Phone:* ${escapeMarkdown(String(order.phone ?? "N/A"))}`,
+    ` *City / Region:* ${escapeMarkdown(String(order.city ?? "N/A"))}`,
+    ` *Location:* ${escapeMarkdown(String(order.location ?? "N/A"))}`,
+    ` *Order Type:* ${escapeMarkdown(String(order.order_type ?? "N/A"))}${isBulk ? " *(Bulk/Franchise)*" : ""}`,
+  ];
+
+  if (options.failureReason) {
+    lines.push(` *Reason:* ${escapeMarkdown(options.failureReason)}`);
+  }
+
+  lines.push(
     `━━━━━━━━━━━━━━━━━━`,
     ` *Items:*`,
     itemsSummary,
     `━━━━━━━━━━━━━━━━━━`,
     ` *Total:* ETB ${order.total ?? 0}`,
-    ` *Payment:* ${order.payment_method ?? "N/A"}`,
-    ` *Notes:* ${order.notes ?? "None"}`,
+    ` *Payment:* ${escapeMarkdown(String(order.payment_method ?? "N/A"))}`,
+    ` *Notes:* ${escapeMarkdown(String(order.notes ?? "None"))}`,
     `━━━━━━━━━━━━━━━━━━`,
-    ` ${dateStr}`,
-    `_This order requires manual processing — not routed to delivery group._`,
-  ].join("\n");
+    ` ${escapeMarkdown(dateStr)}`,
+    `_${escapeMarkdown(footer)}_`,
+  );
 
   await tg("sendMessage", {
     chat_id:    chatId,
-    text,
+    text:       lines.join("\n"),
     parse_mode: "Markdown",
   });
 }
@@ -504,13 +607,25 @@ export async function sendBackorderAlert(order: {
   }
 }
 
-export async function sendToDeliveryGroup(
+export interface DeliveryGroupSendOutcome {
+  ok: boolean;
+  messageId: number | null;
+  errorCode?: number;
+  description?: string;
+  migrateToChatId?: number;
+}
+
+export async function sendToDeliveryGroupWithResult(
   order: Record<string, unknown>
-): Promise<number | null> {
-  const chatId = process.env.TELEGRAM_DELIVERY_GROUP_ID;
+): Promise<DeliveryGroupSendOutcome> {
+  const chatId = process.env.TELEGRAM_DELIVERY_GROUP_ID?.trim();
   if (!chatId) {
     console.warn("[telegram] sendToDeliveryGroup: TELEGRAM_DELIVERY_GROUP_ID is not configured");
-    return null;
+    return {
+      ok: false,
+      messageId: null,
+      description: "TELEGRAM_DELIVERY_GROUP_ID is not configured",
+    };
   }
 
   const text    = formatGroupDeliveryMessage(order);
@@ -524,9 +639,30 @@ export async function sendToDeliveryGroup(
 
   const result = await sendWithButtons(chatId, text, buttons);
   if (result?.ok && result.result?.message_id) {
-    return result.result.message_id as number;
+    return { ok: true, messageId: result.result.message_id as number };
   }
-  return null;
+
+  const errorCode =
+    typeof result?.error_code === "number" ? result.error_code : undefined;
+  const migrateToChatId =
+    typeof result?.parameters?.migrate_to_chat_id === "number"
+      ? result.parameters.migrate_to_chat_id
+      : undefined;
+  const description = result
+    ? String(result.description ?? "Unknown Telegram error")
+    : "No response (missing TELEGRAM_BOT_TOKEN or request failed)";
+
+  const outcome: DeliveryGroupSendOutcome = { ok: false, messageId: null, description };
+  if (errorCode !== undefined) outcome.errorCode = errorCode;
+  if (migrateToChatId !== undefined) outcome.migrateToChatId = migrateToChatId;
+  return outcome;
+}
+
+export async function sendToDeliveryGroup(
+  order: Record<string, unknown>
+): Promise<number | null> {
+  const outcome = await sendToDeliveryGroupWithResult(order);
+  return outcome.messageId;
 }
 
 /** Why a private delivery message did or did not reach the driver. */
