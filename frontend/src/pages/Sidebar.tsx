@@ -226,6 +226,12 @@ const Sidebar: React.FC = () => {
                         SMS Broadcasts
                       </Link>
                     </li>
+                    <li>
+                      <Link to="/dashboard/promotions" className={link('/dashboard/promotions')}>
+                        <span className={icon('/dashboard/promotions')}>local_offer</span>
+                        Promotions
+                      </Link>
+                    </li>
                   </ul>
                 </div>
               )}

@@ -23,6 +23,8 @@ export interface TmaShellProps {
   onToggleTheme: () => void;
   unreadCount: number;
   onOpenNotifications: () => void;
+  /** Optional announcement bar displayed directly beneath the header. */
+  announcement?: React.ReactNode;
   /** Full-screen overlay content. When absent the active tab is rendered. */
   overlay?: React.ReactNode;
   children: React.ReactNode;
@@ -39,6 +41,7 @@ export function TmaShell({
   onToggleTheme,
   unreadCount,
   onOpenNotifications,
+  announcement,
   overlay,
   children,
 }: TmaShellProps) {
@@ -142,6 +145,7 @@ export function TmaShell({
           </div>
         </div>
       </header>
+      {announcement}
 
       <main
         className="mx-auto w-full max-w-md flex-1 px-4 pb-24 pt-4"

@@ -31,6 +31,10 @@ import { validateTelegramInitData } from "../lib/telegram-auth.js";
 import { authenticate, authorise } from "../middleware/auth.js";
 import { orderRateLimit } from "../middleware/rateLimit.js";
 import { logAndSafeMessage, logAndGenericMessage } from "../lib/safeError.js";
+import {
+  evaluatePromotionDiscount,
+  reservePromotionRedemption,
+} from "../lib/promotions.js";
 
 const router = Router();
 
@@ -1957,6 +1961,10 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
     }> = [];
     // ASE-2026-001: the total is the sum of the CATALOGUE prices of the
     // resolved lines, computed inside the transaction below.
+    let subtotal = 0;
+    let discountTotal = 0;
+    let promotionId: string | null = null;
+    let promotionTitle: string | null = null;
     let total: number;
     try {
       await connection.beginTransaction();
@@ -1970,7 +1978,20 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
         unit_cost:    item.unitCost,
       }));
 
-      total = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
+      subtotal = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
+      const promoEval = await evaluatePromotionDiscount(
+        connection,
+        items.map((item) => ({
+          product_id: item.product_id,
+          quantity: item.quantity,
+          unit_price: item.unit_price,
+        })),
+        "tma"
+      );
+      discountTotal = promoEval.discountAmount;
+      promotionId = discountTotal > 0 && promoEval.promotion ? promoEval.promotion.id : null;
+      promotionTitle = discountTotal > 0 && promoEval.promotion ? promoEval.promotion.title_en : null;
+      total = Math.max(0, subtotal - discountTotal);
 
       const isPickup = fields.order_type === "pickup";
       const customerId = crypto.randomUUID();
@@ -1999,13 +2020,32 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
         `SELECT id FROM customers WHERE phone = ?`,
         [fields.phone]
       ) as [any[], any];
+      const resolvedCustomerId = custRows[0].id;
+
+      if (promotionId && discountTotal > 0) {
+        const reserved = await reservePromotionRedemption(connection, {
+          promotionId,
+          orderId,
+          customerId: resolvedCustomerId,
+          chatId: verifiedChatId,
+          channel: "tma",
+          subtotalAmount: subtotal,
+          discountAmount: discountTotal,
+        });
+        if (!reserved) {
+          discountTotal = 0;
+          promotionId = null;
+          promotionTitle = null;
+          total = subtotal;
+        }
+      }
 
       await connection.query(
         `INSERT INTO orders
            (id, source, customer_name, phone, location, city, gender, age_group,
-            order_type, status, total, notes, customer_id, delivery_date, payment_status,
-            telegram_chat_id)
-         VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?)`,
+            order_type, status, total, subtotal, discount_total, promotion_id, promotion_title,
+            notes, customer_id, delivery_date, payment_status, telegram_chat_id)
+         VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)`,
         [
           orderId,
           fields.customer_name,
@@ -2016,8 +2056,12 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
           fields.age_group ?? null,
           fields.order_type,
           total,
+          subtotal,
+          discountTotal,
+          promotionId,
+          promotionTitle,
           fields.notes ?? null,
-          custRows[0].id,
+          resolvedCustomerId,
           fields.delivery_date ?? null,
           verifiedChatId,
         ]
@@ -2082,6 +2126,12 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
         `*Items Ordered:*`,
         itemsText,
         ``,
+        ...(discountTotal > 0
+          ? [
+              `*Subtotal:* ETB ${subtotal.toLocaleString()}`,
+              `*Discount${promotionTitle ? ` (${escapeMarkdown(promotionTitle)})` : ""}:* -ETB ${discountTotal.toLocaleString()}`,
+            ]
+          : []),
         `*Total:* ETB ${total.toLocaleString()}`,
         `----------------------------------`,
         isPickup
@@ -2096,6 +2146,9 @@ router.post("/app-order", orderRateLimit, async (req: Request, res: Response): P
       success: true,
       data: {
         id: orderId,
+        subtotal,
+        discount_total: discountTotal,
+        promotion_title: promotionTitle,
         total,
       },
     });

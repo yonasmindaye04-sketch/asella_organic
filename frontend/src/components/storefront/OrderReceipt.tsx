@@ -12,7 +12,9 @@ export interface ReceiptData {
   date: string;
   cashier?: string;
   paymentMethod?: string;
+  subtotal?: number;
   discount?: number;
+  promotionTitle?: string;
   /**
    * The capability that opens the full tracking page (ASE-2026-026).
    * Without it the printed slip can only send the customer to the
@@ -169,9 +171,15 @@ const OrderReceipt: React.FC<OrderReceiptProps> = ({ data, onClose }) => {
                 {/* Bold Line Above Total */}
                 <div style={{ borderTop: '2px solid #000', margin: '4px 0 2px' }}></div>
 
+                {Boolean(data.discount && data.discount > 0 && data.subtotal) && (
+                  <div className="no-break" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '1px 0', fontWeight: 600 }}>
+                    <span>Subtotal</span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{Number(data.subtotal).toLocaleString()} ETB</span>
+                  </div>
+                )}
                 {Boolean(data.discount && data.discount > 0) && (
                   <div className="no-break" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '1px 0', color: '#166534', fontWeight: 600 }}>
-                    <span>Discount</span>
+                    <span>Discount{data.promotionTitle ? ` (${data.promotionTitle})` : ''}</span>
                     <span style={{ whiteSpace: 'nowrap' }}>- {Number(data.discount).toLocaleString()} ETB</span>
                   </div>
                 )}

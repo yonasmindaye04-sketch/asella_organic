@@ -228,6 +228,7 @@ export interface StoreTabProps extends ProductGridProps {
   inStockOnly: boolean;
   onInStockOnlyChange: (value: boolean) => void;
   totalProducts: number;
+  banner?: React.ReactNode;
 }
 
 function CategoryCircles({
@@ -292,6 +293,7 @@ export function StoreTab({
   inStockOnly,
   onInStockOnlyChange,
   totalProducts,
+  banner,
   onHapticSelection,
   ...gridProps
 }: StoreTabProps & { onHapticSelection?: () => void }) {
@@ -304,6 +306,8 @@ export function StoreTab({
         <h1 className="font-heading text-2xl font-extrabold tracking-tight text-ink">{t('store.title')}</h1>
         <p className="mt-0.5 text-xs text-muted">{t('store.count', { count: totalProducts })}</p>
       </div>
+
+      {banner}
 
       <div className="relative">
         <i className="fa-solid fa-magnifying-glass pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[14px] text-muted" aria-hidden="true" />

@@ -19,6 +19,8 @@ export interface CheckoutViewProps {
   form: CheckoutFormState;
   onChange: (form: CheckoutFormState) => void;
   total: number;
+  discountAmount?: number;
+  discountLabel?: string;
   submitting: boolean;
   error: string | null;
   onSubmit: () => void;
@@ -36,12 +38,15 @@ export function CheckoutView({
   form,
   onChange,
   total,
+  discountAmount = 0,
+  discountLabel,
   submitting,
   error,
   onSubmit,
 }: CheckoutViewProps) {
   const { t } = useMiniAppI18n();
   const isPickup = form.orderType === 'pickup';
+  const netTotal = Math.max(0, total - discountAmount);
   return (
     <div className="rounded-xl border border-line bg-panel p-4 shadow-sm">
       <h1 className="mb-1 font-heading text-base font-bold text-ink">
@@ -177,9 +182,24 @@ export function CheckoutView({
         </div>
 
         <div className="space-y-1 rounded-lg border border-line bg-cream p-3 text-xs">
+          {discountAmount > 0 && (
+            <>
+              <div className="flex justify-between text-ink2">
+                <span>{t('cart.subtotal')}</span>
+                <span className="font-mono">{formatEtb(total)}</span>
+              </div>
+              <div className="flex justify-between font-semibold text-emerald-700">
+                <span>
+                  {t('cart.discount')}
+                  {discountLabel ? ` (${discountLabel})` : ''}
+                </span>
+                <span className="font-mono">-{formatEtb(discountAmount)}</span>
+              </div>
+            </>
+          )}
           <div className="flex justify-between font-semibold text-ink">
             <span>{t('checkout.total')}</span>
-            <span className="font-mono text-brand-900">{formatEtb(total)}</span>
+            <span className="font-mono text-brand-900">{formatEtb(netTotal)}</span>
           </div>
           <p className="text-xs text-muted">
             Receipt will be sent directly to your Telegram chat.
@@ -191,7 +211,7 @@ export function CheckoutView({
           disabled={submitting}
           className="w-full rounded-lg bg-brand-solid py-2.5 text-xs font-semibold text-white shadow-sm hover:brightness-95 disabled:opacity-50"
         >
-          {submitting ? t('checkout.submitting') : t('checkout.submit', { total: formatEtb(total) })}
+          {submitting ? t('checkout.submitting') : t('checkout.submit', { total: formatEtb(netTotal) })}
         </button>
       </form>
     </div>

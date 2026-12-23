@@ -9,6 +9,7 @@ import cron from "node-cron";
 import { sendMorningBriefing, initBotConfiguration } from "./lib/telegram.js";
 import { sendWeeklyAffiliateReports } from "./scripts/affiliate-report-cron.js";
 import { startSmsDispatcher, stopSmsDispatcher } from "./lib/smsQueue.js";
+import { syncPromotionSchedules } from "./lib/promotions.js";
 import { reencryptPlaintextTwoFaSecrets } from "./lib/twoFaSecrets.js";
 import { warnOnMissingOrderColumns } from "./config/db.js";
 
@@ -83,6 +84,13 @@ cron.schedule("30 19 * * *", () => void sendMorningBriefing({ slot: "evening" })
 // ── Weekly affiliate sales & engagement summary (Mondays, 8:00 AM EAT) ──
 cron.schedule("0 8 * * 1", () => {
   void sendWeeklyAffiliateReports();
+}, {
+  timezone: "Africa/Addis_Ababa",
+});
+
+// ── Promotion lifecycle sync (every minute, EAT) ─────────────────────────
+cron.schedule("* * * * *", () => {
+  void syncPromotionSchedules();
 }, {
   timezone: "Africa/Addis_Ababa",
 });

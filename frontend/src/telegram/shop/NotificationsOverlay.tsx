@@ -115,11 +115,25 @@ export function NotificationsOverlay({ initData, onClose, onViewOrder }: Notific
               <div className="flex items-start gap-2.5">
                 <span
                   className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
-                    item.read ? 'bg-brand-100 text-brand-700' : 'bg-brand-solid text-white'
+                    item.type === 'promotion'
+                      ? item.read
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-amber-600 text-white'
+                      : item.read
+                        ? 'bg-brand-100 text-brand-700'
+                        : 'bg-brand-solid text-white'
                   }`}
                   aria-hidden="true"
                 >
-                  <i className={`fa-solid ${item.type === 'order_created' ? 'fa-box' : 'fa-truck-fast'} text-[13px]`} />
+                  <i
+                    className={`fa-solid ${
+                      item.type === 'promotion'
+                        ? 'fa-tag'
+                        : item.type === 'order_created'
+                          ? 'fa-box'
+                          : 'fa-truck-fast'
+                    } text-[13px]`}
+                  />
                 </span>
 
                 <div className="min-w-0 flex-1">

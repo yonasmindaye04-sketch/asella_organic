@@ -432,7 +432,10 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen = true, onClose }) => {
                   longer reaches it now that the blanket role bypass is
                   gone, so it must not be offered here either. */}
               {role === 'admin' && (
-                <NavItem to="/dashboard/affiliates" icon="handshake" label="Affiliate Control" />
+                <ul className="sidebar-nav-group">
+                  <NavItem to="/dashboard/promotions" icon="local_offer" label="Promotions" />
+                  <NavItem to="/dashboard/affiliates" icon="handshake" label="Affiliate Control" />
+                </ul>
               )}
             </>
           )}

@@ -131,7 +131,13 @@ export interface PlaceOrderPayload {
 export async function placeOrder(
   initData: string,
   payload: PlaceOrderPayload
-): Promise<{ id: string; total: number }> {
+): Promise<{
+  id: string;
+  subtotal?: number;
+  discount_total?: number;
+  promotion_title?: string | null;
+  total: number;
+}> {
   return request('/app-order', initData, {
     method: 'POST',
     body: JSON.stringify({ ...payload, initData }),

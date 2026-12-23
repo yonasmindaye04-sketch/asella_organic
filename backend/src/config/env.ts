@@ -64,6 +64,7 @@ const EnvSchema = z.object({
     .min(16, "TELEGRAM_WEBHOOK_SECRET must be at least 16 characters").optional().or(z.literal("")),
   TELEGRAM_ADMIN_CHAT_ID: z.string().min(1).optional().or(z.literal("")),
   TELEGRAM_DELIVERY_GROUP_ID: z.string().min(1).optional().or(z.literal("")),
+  TELEGRAM_PROMO_CHANNEL_ID: z.string().min(1).optional().or(z.literal("")),
   TELEGRAM_MINIAPP_URL: z.string().url().optional().or(z.literal("")),
   TELEGRAM_BOT_NAME: z.string().optional().or(z.literal("")),
   TELEGRAM_BOT_USERNAME: z.string().optional().or(z.literal("")),

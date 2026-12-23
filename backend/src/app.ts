@@ -51,6 +51,7 @@ import smsRoutes            from "./routes/sms.js";
 import callcenterRoutes     from "./routes/callcenter.js";
 import performanceRoutes   from "./routes/performance.js";
 import messagesRoutes      from "./routes/messages.js";
+import promotionRoutes     from "./routes/promotions.js";
 import affiliatePortalRoutes, { publicAffiliateRouter } from "./routes/affiliatePortal.js";
 
 const app = express();
@@ -431,6 +432,7 @@ const routeMounts: Array<[string, express.Router]> = [
   ["/callcenter",   callcenterRoutes],
   ["/performance",  performanceRoutes],
   ["/messages",     messagesRoutes],
+  ["/promotions",   promotionRoutes],
 ];
 
 // ── Public affiliate click tracking ────────────────────────────────────────

@@ -19,6 +19,10 @@ import { require2FA }   from "../middleware/2fa.js";
 import { validate }     from "../middleware/validate.js";
 import { recordMovement } from "../lib/inventory.js";
 import {
+  evaluatePromotionDiscount,
+  reservePromotionRedemption,
+} from "../lib/promotions.js";
+import {
   InsufficientStockError,
   backorderedProductIds,
   releaseStock,
@@ -433,7 +437,26 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
     );
     const stockStatus = backorderedItems.length > 0 ? "backordered" : "reserved";
 
-    const total = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
+    const subtotal = items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0);
+    // Automatic fixed discounts apply to public website orders only;
+    // staff-entered manual/wholesale orders keep their own negotiated pricing.
+    const shouldApplyStorefrontPromo = fields.source === "website" && !staffUserId;
+    const promoEval = shouldApplyStorefrontPromo
+      ? await evaluatePromotionDiscount(
+          connection,
+          items.map((item) => ({
+            product_id: item.product_id,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+          })),
+          "website"
+        )
+      : { promotion: null, subtotal, eligibleSubtotal: 0, discountAmount: 0, netTotal: subtotal, minOrderShortfall: 0 };
+
+    let discountTotal = promoEval.discountAmount;
+    let promotionId: string | null = discountTotal > 0 && promoEval.promotion ? promoEval.promotion.id : null;
+    let promotionTitle: string | null = discountTotal > 0 && promoEval.promotion ? promoEval.promotion.title_en : null;
+    let total = Math.max(0, subtotal - discountTotal);
 
     const cleanCity = fields.city ? String(fields.city).replace(/\s+/g, " ").trim() : fields.city;
     const cleanLocation = fields.location ? String(fields.location).replace(/\s+/g, " ").trim() : fields.location;
@@ -459,16 +482,35 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
     ) as [any[], any];
     const customerId = custRows[0].id;
 
+    if (promotionId && discountTotal > 0) {
+      const reserved = await reservePromotionRedemption(connection, {
+        promotionId,
+        orderId,
+        customerId,
+        channel: "website",
+        subtotalAmount: subtotal,
+        discountAmount: discountTotal,
+      });
+      if (!reserved) {
+        discountTotal = 0;
+        promotionId = null;
+        promotionTitle = null;
+        total = subtotal;
+      }
+    }
+
     await connection.query(
       `INSERT INTO orders
          (id, source, customer_name, phone, location, city, gender, age_group,
-          order_type, franchise_type, status, total, notes, customer_id, delivery_date, payment_status,
+          order_type, franchise_type, status, total, subtotal, discount_total,
+          promotion_id, promotion_title, notes, customer_id, delivery_date, payment_status,
           created_by_staff_id, tracking_token, stock_status, backorder_items)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)`,
       [
         orderId, fields.source, fields.customer_name, fields.phone,
         cleanLocation, cleanCity, fields.gender ?? null,
         fields.age_group ?? null, fields.order_type, franchiseType, total,
+        subtotal, discountTotal, promotionId, promotionTitle,
         fields.notes ?? null, customerId, fields.delivery_date ?? null, staffUserId,
         trackingToken, stockStatus,
         backorderedItems.length > 0 ? JSON.stringify(backorderedItems) : null,
@@ -652,10 +694,13 @@ router.post("/", orderRateLimit, authenticateOptional, async (req: Request, res:
     res.status(201).json({
       success: true,
       data: {
-        id:               orderId,
+        id:                orderId,
+        subtotal,
+        discount_total:    discountTotal,
+        promotion_title:   promotionTitle,
         total,
-        tracking_token:   trackingToken,
-        stock_status:     stockStatus,
+        tracking_token:    trackingToken,
+        stock_status:      stockStatus,
         backordered_items: backorderedItems,
       },
     });

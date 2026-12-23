@@ -1,7 +1,11 @@
 import React, { useEffect, Suspense } from 'react';
 import Header from '../components/storefront/Header';
 import Hero from '../components/storefront/Hero';
+import PromoAnnouncementBar from '../components/storefront/PromoAnnouncementBar';
+import PromoBanner from '../components/storefront/PromoBanner';
 import ScrollReveal from '../components/ui/ScrollReveal';
+import { useActivePromotion } from '../hooks/useActivePromotion';
+import { useLanguage } from '../LanguageContext';
 
 const DailyHighlights = React.lazy(() => import('../components/storefront/DailyHighlights'));
 const BestSellers = React.lazy(() => import('../components/storefront/BestSellers'));
@@ -11,6 +15,9 @@ const Footer = React.lazy(() => import('../components/storefront/Footer'));
 const OrderForm = React.lazy(() => import('../components/storefront/OrderForm'));
 
 const Storefront: React.FC = () => {
+  const { promotion } = useActivePromotion('website');
+  const { language } = useLanguage();
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const ref = params.get('ref') || params.get('aff');
@@ -38,8 +45,10 @@ const Storefront: React.FC = () => {
 
   return (
     <div className="storefront-page">
+      <PromoAnnouncementBar promotion={promotion} language={language} />
       <Header />
       <Hero />
+      <PromoBanner promotion={promotion} language={language} />
 
       {/* Daily Highlights — fade up */}
       <ScrollReveal variant="fade-up" duration={800}>

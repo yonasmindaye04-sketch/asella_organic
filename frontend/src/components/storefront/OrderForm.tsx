@@ -9,6 +9,7 @@ import type { ReceiptData } from './OrderReceipt';
 import { api, type Order } from '../../services/api';
 import { saveTrackingToken } from '../../utils/tracking';
 import { useLanguage } from '../../LanguageContext';
+import { estimateFixedDiscount, useActivePromotion } from '../../hooks/useActivePromotion';
 import ButtonSpinner from '../ui/ButtonSpinner';
 
 import { COUNTRY_CODES as _CC } from '../../constants/countries';
@@ -21,6 +22,7 @@ const OrderForm: React.FC = () => {
   );
   const { products } = useProducts();
   const { t } = useLanguage();
+  const { promotion } = useActivePromotion('website');
 
   const [formData, setFormData] = useState({
     name: '',
@@ -93,7 +95,23 @@ const OrderForm: React.FC = () => {
     return sum + (price * qty);
   }, 0);
 
-  const total = itemsTotal + deliveryFee;
+  const discountEstimate = estimateFixedDiscount(
+    formData.source === 'website' ? promotion : null,
+    items
+      .filter((item) => item.name !== '')
+      .map((item) => {
+        const product = products.find((p) => p.name === item.name && p.package_size === item.packageSize);
+        return {
+          productId: product?.id ?? null,
+          productGroupId: (product as any)?.product_group_id ?? null,
+          quantity: Number(item.qty) || 1,
+          unitPrice: product ? Number(product.price) : 0,
+        };
+      })
+  );
+
+  const discountAmount = discountEstimate.discountAmount;
+  const total = Math.max(0, itemsTotal - discountAmount) + deliveryFee;
 
   const addItemRow = () => {
     setItems([...items, { name: '', packageSize: '', qty: 1 }]);
@@ -221,6 +239,8 @@ const OrderForm: React.FC = () => {
         );
         if (fullOrder.success && fullOrder.data) {
           const order = fullOrder.data;
+          const serverDiscount = Number(res.data.discount_total ?? (order as any).discount_total ?? 0);
+          const serverSubtotal = Number(res.data.subtotal ?? (order as any).subtotal ?? 0);
           setReceiptData({
             orderId: order.id,
             customerName: order.customer_name,
@@ -228,6 +248,9 @@ const OrderForm: React.FC = () => {
             city: order.city || '',
             location: order.location || '',
             orderType: order.source,
+            subtotal: serverSubtotal > 0 ? serverSubtotal : undefined,
+            discount: serverDiscount > 0 ? serverDiscount : undefined,
+            promotionTitle: res.data.promotion_title ?? (order as any).promotion_title ?? undefined,
             total: Number(order.total || order.total_amount || 0),
             items: (order.items || []).map(item => ({
               name: item.item_name,
@@ -247,6 +270,9 @@ const OrderForm: React.FC = () => {
             city: formData.city,
             location: formData.location,
             orderType: formData.order_type,
+            subtotal: Number(res.data.subtotal ?? itemsTotal),
+            discount: Number(res.data.discount_total ?? 0) || undefined,
+            promotionTitle: res.data.promotion_title ?? undefined,
             total: res.data.total,
             items: orderItems,
             date: new Date().toISOString(),
@@ -524,6 +550,16 @@ const OrderForm: React.FC = () => {
             <div className="text-white/70 text-xs font-mono mb-1">
               Subtotal: <span className="text-white/90">{itemsTotal.toLocaleString()} {t('common.currency')}</span>
             </div>
+            {discountAmount > 0 && promotion && (
+              <div className="text-emerald-300 text-xs font-mono mb-1">
+                Discount ({promotion.title_en}): <span className="font-bold">-{discountAmount.toLocaleString()} {t('common.currency')}</span>
+              </div>
+            )}
+            {discountAmount === 0 && promotion && discountEstimate.minOrderShortfall > 0 && hasItems && formData.source === 'website' && (
+              <div className="text-amber-300 text-[11px] font-mono mb-1">
+                Add {discountEstimate.minOrderShortfall.toLocaleString()} {t('common.currency')} more to save {promotion.fixed_discount_amount.toLocaleString()} {t('common.currency')}
+              </div>
+            )}
             {deliveryFee > 0 && (
               <div className="text-white/70 text-xs font-mono mb-1">
                 Delivery Fee: <span className="text-highland-gold/80">{deliveryFee.toLocaleString()} {t('common.currency')}</span>

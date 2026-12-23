@@ -25,6 +25,7 @@ const ROUTE_LABELS: Record<string, string> = {
   '/dashboard/notifications': 'Notifications',
   '/dashboard/customers': 'Customer Intelligence',
   '/dashboard/sms': 'SMS Campaigns',
+  '/dashboard/promotions': 'Promotions & Banners',
   '/dashboard/media': 'Media Library',
   '/dashboard/expenses': 'Operating Expenses',
   '/dashboard/change-password': 'Security Settings',

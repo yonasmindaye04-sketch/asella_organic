@@ -35,6 +35,23 @@ export function ConfirmationView({
           <dt className="text-muted">{t('confirm.orderId')}</dt>
           <dd className="font-mono font-bold text-ink">{confirmation.orderId}</dd>
         </div>
+        {Boolean(confirmation.discountTotal && confirmation.discountTotal > 0) && (
+          <>
+            {confirmation.subtotal ? (
+              <div className="flex justify-between">
+                <dt className="text-muted">{t('cart.subtotal')}</dt>
+                <dd className="font-mono text-ink2">{formatEtb(confirmation.subtotal)}</dd>
+              </div>
+            ) : null}
+            <div className="flex justify-between font-semibold text-emerald-700">
+              <dt>
+                {t('cart.discount')}
+                {confirmation.promotionTitle ? ` (${confirmation.promotionTitle})` : ''}
+              </dt>
+              <dd className="font-mono">-{formatEtb(confirmation.discountTotal || 0)}</dd>
+            </div>
+          </>
+        )}
         <div className="flex justify-between">
           <dt className="text-muted">{t('confirm.total')}</dt>
           <dd className="font-mono font-bold text-brand-900">{formatEtb(confirmation.total)}</dd>

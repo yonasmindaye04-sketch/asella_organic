@@ -340,6 +340,24 @@ export async function sendWithButtons(
   });
 }
 
+export async function sendPhotoWithButtons(
+  chatId: string | number,
+  photoUrl: string,
+  caption: string,
+  buttons?: Array<Array<{ text: string; callback_data?: string; url?: string; web_app?: { url: string } }>>
+): Promise<any> {
+  const body: Record<string, unknown> = {
+    chat_id:    chatId,
+    photo:      photoUrl,
+    caption,
+    parse_mode: "Markdown",
+  };
+  if (buttons && buttons.length > 0) {
+    body.reply_markup = { inline_keyboard: buttons };
+  }
+  return tg("sendPhoto", body);
+}
+
 export async function setChatMenuButton(
   webAppUrl: string,
   buttonText = "Store"

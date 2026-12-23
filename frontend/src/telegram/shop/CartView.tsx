@@ -10,6 +10,10 @@ import { useMiniAppI18n } from './MiniAppI18n';
 export interface CartViewProps {
   cart: CartItem[];
   total: number;
+  discountAmount?: number;
+  discountLabel?: string;
+  minOrderShortfall?: number;
+  promoAmount?: number;
   referralCode: string;
   onReferralCodeChange: (value: string) => void;
   onIncrement: (productId: string) => void;
@@ -22,6 +26,10 @@ export interface CartViewProps {
 export function CartView({
   cart,
   total,
+  discountAmount = 0,
+  discountLabel,
+  minOrderShortfall = 0,
+  promoAmount = 0,
   referralCode,
   onReferralCodeChange,
   onIncrement,
@@ -31,6 +39,7 @@ export function CartView({
   onCheckout,
 }: CartViewProps) {
   const { t } = useMiniAppI18n();
+  const netTotal = Math.max(0, total - discountAmount);
 
   if (cart.length === 0) {
     return (
@@ -130,13 +139,30 @@ export function CartView({
           <dt>{t('cart.subtotal')}</dt>
           <dd className="font-mono">{formatEtb(total)}</dd>
         </div>
+        {discountAmount > 0 && (
+          <div className="flex justify-between font-semibold text-emerald-700">
+            <dt>
+              {t('cart.discount')}
+              {discountLabel ? ` (${discountLabel})` : ''}
+            </dt>
+            <dd className="font-mono">-{formatEtb(discountAmount)}</dd>
+          </div>
+        )}
+        {discountAmount === 0 && minOrderShortfall > 0 && promoAmount > 0 && (
+          <div className="rounded-md bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] font-medium text-amber-800">
+            {t('cart.minOrderHint', {
+              shortfall: formatEtb(minOrderShortfall),
+              discount: formatEtb(promoAmount),
+            })}
+          </div>
+        )}
         <div className="flex justify-between text-ink2">
           <dt>{t('cart.delivery')}</dt>
           <dd className="font-medium text-brand-700">{t('cart.deliveryValue')}</dd>
         </div>
         <div className="flex justify-between border-t border-brand-50 pt-1 text-sm font-bold text-ink">
           <dt>{t('cart.total')}</dt>
-          <dd className="font-mono text-brand-900">{formatEtb(total)}</dd>
+          <dd className="font-mono text-brand-900">{formatEtb(netTotal)}</dd>
         </div>
       </dl>
 

@@ -14,6 +14,9 @@ export interface CartItem {
 
 export interface OrderConfirmation {
   orderId: string;
+  subtotal?: number;
+  discountTotal?: number;
+  promotionTitle?: string | null;
   total: number;
   customerName: string;
   phone: string;

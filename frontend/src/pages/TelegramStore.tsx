@@ -13,6 +13,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTelegram } from '../context/TelegramContext';
 import { useGroupedProducts, type GroupedProduct } from '../hooks/useProducts';
+import {
+  estimateFixedDiscount,
+  useActivePromotion,
+} from '../hooks/useActivePromotion';
+import PromoAnnouncementBar from '../components/storefront/PromoAnnouncementBar';
+import PromoBanner from '../components/storefront/PromoBanner';
 
 import { AccountTab } from '../telegram/shop/AccountTab';
 import { CartView } from '../telegram/shop/CartView';
@@ -65,6 +71,7 @@ export const TelegramStore: React.FC = () => {
   const theme = useTelegramTheme(colorScheme);
   const notifications = useNotifications(initData);
   const { language } = useMiniAppI18n();
+  const { promotion: activePromo } = useActivePromotion('tma');
 
   // Read inside the persisted-state callbacks without making them depend on
   // the language value, which would re-queue a write on every switch.
@@ -355,6 +362,34 @@ export const TelegramStore: React.FC = () => {
     inStockOnly,
   });
 
+  const discountEstimate = useMemo(() => {
+    const groupByProductId = new Map<string, string | null>();
+    for (const group of groupedProducts) {
+      const groupId = (group as any).id ?? null;
+      for (const variant of group.variants) {
+        groupByProductId.set(variant.id, (variant as any).product_group_id ?? groupId);
+      }
+    }
+    return estimateFixedDiscount(
+      activePromo,
+      cart.cart.map((item) => ({
+        productId: item.productId,
+        productGroupId: groupByProductId.get(item.productId) ?? null,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+      }))
+    );
+  }, [activePromo, cart.cart, groupedProducts]);
+
+  const promoLabel = useMemo(() => {
+    if (!activePromo) return undefined;
+    if (language === 'am') return activePromo.title_am || activePromo.title_en;
+    if (language === 'or') return activePromo.title_or || activePromo.title_en;
+    return activePromo.title_en;
+  }, [activePromo, language]);
+
+  const netCartTotal = discountEstimate.discountAmount > 0 ? discountEstimate.netTotal : cart.cartTotal;
+
   const openProduct = useCallback(
     (product: GroupedProduct) => {
       setSelectedProduct(product);
@@ -425,6 +460,9 @@ export const TelegramStore: React.FC = () => {
 
       setConfirmation({
         orderId: result.id,
+        subtotal: result.subtotal ?? cart.cartTotal,
+        discountTotal: result.discount_total ?? 0,
+        promotionTitle: result.promotion_title ?? null,
         total: result.total,
         customerName: form.customerName.trim(),
         phone: form.phone.trim(),
@@ -467,16 +505,16 @@ export const TelegramStore: React.FC = () => {
   // MainButton reflects the current overlay, mirroring the checkout CTA.
   useEffect(() => {
     if (overlay === 'cart' && cart.cart.length > 0) {
-      mainButton.show(`Checkout - ${formatEtb(cart.cartTotal)}`, () => {
+      mainButton.show(`Checkout - ${formatEtb(netCartTotal)}`, () => {
         haptic.selection();
         navigate(activeTab, 'checkout');
       });
     } else if (overlay === 'checkout') {
-      mainButton.show(`Place Order - ${formatEtb(cart.cartTotal)}`, () => {
+      mainButton.show(`Place Order - ${formatEtb(netCartTotal)}`, () => {
         void handlePlaceOrder();
       });
     } else if (overlay === 'details' && cart.totalCartCount > 0) {
-      mainButton.show(`View Cart (${cart.totalCartCount}) - ${formatEtb(cart.cartTotal)}`, () => {
+      mainButton.show(`View Cart (${cart.totalCartCount}) - ${formatEtb(netCartTotal)}`, () => {
         haptic.selection();
         navigate(activeTab, 'cart');
       });
@@ -487,7 +525,7 @@ export const TelegramStore: React.FC = () => {
     return () => {
       mainButton.hide();
     };
-  }, [overlay, cart.cart.length, cart.cartTotal, cart.totalCartCount, mainButton, handlePlaceOrder, haptic]);
+  }, [overlay, cart.cart.length, netCartTotal, cart.totalCartCount, mainButton, handlePlaceOrder, haptic]);
 
   const overlayContent = useMemo(() => {
     switch (overlay) {
@@ -496,6 +534,10 @@ export const TelegramStore: React.FC = () => {
           <CartView
             cart={cart.cart}
             total={cart.cartTotal}
+            discountAmount={discountEstimate.discountAmount}
+            discountLabel={promoLabel}
+            minOrderShortfall={discountEstimate.minOrderShortfall}
+            promoAmount={activePromo?.fixed_discount_amount ?? 0}
             referralCode={referralCode}
             onReferralCodeChange={setReferralCode}
             onIncrement={(id) => cart.updateQuantity(id, 1)}
@@ -512,6 +554,8 @@ export const TelegramStore: React.FC = () => {
             form={form}
             onChange={setForm}
             total={cart.cartTotal}
+            discountAmount={discountEstimate.discountAmount}
+            discountLabel={promoLabel}
             submitting={submittingOrder}
             error={orderError}
             onSubmit={() => void handlePlaceOrder()}
@@ -570,6 +614,9 @@ export const TelegramStore: React.FC = () => {
   }, [
     overlay,
     cart,
+    discountEstimate,
+    promoLabel,
+    activePromo,
     referralCode,
     form,
     submittingOrder,
@@ -663,6 +710,17 @@ export const TelegramStore: React.FC = () => {
             inStockOnly={inStockOnly}
             onInStockOnlyChange={setInStockOnly}
             totalProducts={groupedProducts.length}
+            banner={
+              <PromoBanner
+                promotion={activePromo}
+                language={language}
+                compact
+                onAction={() => {
+                  haptic.selection();
+                  setActiveCategory('all');
+                }}
+              />
+            }
             onHapticSelection={() => haptic.selection()}
             products={filteredProducts}
             selectedVariants={selectedVariants}
@@ -699,6 +757,8 @@ export const TelegramStore: React.FC = () => {
     haptic,
     profile,
     user,
+    activePromo,
+    language,
   ]);
 
   return (
@@ -720,6 +780,17 @@ export const TelegramStore: React.FC = () => {
         setOverlay('notifications');
         notifications.reset();
       }}
+      announcement={
+        <PromoAnnouncementBar
+          promotion={activePromo}
+          language={language}
+          compact
+          onAction={() => {
+            haptic.selection();
+            navigate('store', null);
+          }}
+        />
+      }
       overlay={overlayContent}
     >
       {tabContent}
