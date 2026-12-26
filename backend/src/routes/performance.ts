@@ -240,6 +240,9 @@ router.get(
       ) as [any[], any];
 
       // ── 3. Sales aggregates (call centre + employees) ────────────────────
+      // Strictly attributed to `created_by_staff_id` so updating a status or
+      // editing another staff member's order never double-counts or transfers
+      // sales credit.
       const [salesRows] = await pool.query(
         `SELECT sub.staff_id,
                 COUNT(*)                                                                AS total_orders,
@@ -253,19 +256,7 @@ router.get(
            FROM staff_users su
            JOIN orders o ON o.deleted_at IS NULL
              AND o.created_at BETWEEN ? AND ?
-             AND (
-               o.created_by_staff_id = su.id
-               OR o.assigned_to LIKE CONCAT('%', su.username, '%')
-               OR (su.telegram_username IS NOT NULL AND su.telegram_username != '' AND o.assigned_to LIKE CONCAT('%', su.telegram_username, '%'))
-               OR EXISTS (
-                 SELECT 1 FROM order_status_history osh
-                 WHERE osh.order_id = o.id
-                   AND (
-                     osh.changed_by = su.username
-                     OR (su.telegram_username IS NOT NULL AND su.telegram_username != '' AND LOWER(osh.changed_by) = LOWER(su.telegram_username))
-                   )
-               )
-             )
+             AND o.created_by_staff_id = su.id
            WHERE su.role IN (?)
              AND su.deleted_at IS NULL
          ) sub
@@ -344,24 +335,10 @@ router.get(
              AND (
                o.created_at BETWEEN ? AND ?
                OR (o.delivery_date IS NOT NULL AND o.delivery_date BETWEEN DATE(?) AND DATE(?))
-               OR EXISTS (
-                 SELECT 1 FROM order_status_history osh_win
-                 WHERE osh_win.order_id = o.id
-                   AND osh_win.created_at BETWEEN ? AND ?
-               )
              )
              AND (
                o.assigned_to LIKE CONCAT('%', su.username, '%')
                OR (su.telegram_username IS NOT NULL AND su.telegram_username != '' AND o.assigned_to LIKE CONCAT('%', su.telegram_username, '%'))
-               OR EXISTS (
-                 SELECT 1 FROM order_status_history osh
-                 WHERE osh.order_id = o.id
-                   AND (
-                     osh.changed_by = su.username
-                     OR (su.telegram_username IS NOT NULL AND su.telegram_username != '' AND LOWER(osh.changed_by) = LOWER(su.telegram_username))
-                   )
-                   AND osh.created_at BETWEEN ? AND ?
-               )
              )
            LEFT JOIN (
              SELECT order_id, MIN(created_at) AS delivered_at
@@ -374,8 +351,6 @@ router.get(
          ) sub
          GROUP BY sub.driver_key`,
         [
-          params[0], params[1],
-          params[0], params[1],
           params[0], params[1],
           params[0], params[1],
           params[0], params[1],
@@ -715,9 +690,8 @@ router.get(
         const matchConds = [
           "o.created_by_staff_id = ?",
           "o.assigned_to LIKE CONCAT('%', ?, '%')",
-          "EXISTS (SELECT 1 FROM order_status_history osh WHERE osh.order_id = o.id AND osh.changed_by = ?)"
         ];
-        const matchVals: unknown[] = [staffId, username, username];
+        const matchVals: unknown[] = [staffId, username];
 
         if (telegramUsername) {
           matchConds.push("o.assigned_to LIKE CONCAT('%', ?, '%')");
@@ -852,9 +826,8 @@ router.get(
         const storeConds = [
           "o.created_by_staff_id = ?",
           "LOWER(COALESCE(o.order_type, '')) LIKE '%pickup%'",
-          "EXISTS (SELECT 1 FROM order_status_history osh WHERE osh.order_id = o.id AND (osh.changed_by = ? OR osh.changed_by = ?))"
         ];
-        const storeVals: unknown[] = [staffId, username, staffId];
+        const storeVals: unknown[] = [staffId];
         if (storeLoc) {
           storeConds.push("(o.location LIKE CONCAT('%', ?, '%') OR o.city LIKE CONCAT('%', ?, '%'))");
           storeVals.push(storeLoc, storeLoc);
@@ -960,12 +933,8 @@ router.get(
              AND (
                o.created_by_staff_id = ?
                OR (o.source IN ('phone', 'call_center') AND (o.created_by_staff_id = ? OR o.created_by_staff_id IS NULL))
-               OR EXISTS (
-                 SELECT 1 FROM order_status_history osh
-                 WHERE osh.order_id = o.id AND (osh.changed_by = ? OR osh.changed_by = ?)
-               )
              )`,
-          [params[0], params[1], staffId, staffId, username, staffId]
+          [params[0], params[1], staffId, staffId]
         )) as [any[], any];
 
         // Call metrics from daily reports
@@ -1053,18 +1022,8 @@ router.get(
         // ── 4. COUNTER STAFF / EMPLOYEE OPERATIONAL KPIS ────────────────────
         const staffConds = [
           "o.created_by_staff_id = ?",
-          "o.assigned_to LIKE CONCAT('%', ?, '%')",
-          "EXISTS (SELECT 1 FROM order_status_history osh WHERE osh.order_id = o.id AND osh.changed_by = ?)"
         ];
-        const staffVals: unknown[] = [staffId, username, username];
-        if (telegramUsername) {
-          staffConds.push("o.assigned_to LIKE CONCAT('%', ?, '%')");
-          staffVals.push(telegramUsername);
-        }
-        if (fullName) {
-          staffConds.push("o.assigned_to LIKE CONCAT('%', ?, '%')");
-          staffVals.push(fullName);
-        }
+        const staffVals: unknown[] = [staffId];
 
         const whereStaff = `(${staffConds.join(" OR ")})`;
 

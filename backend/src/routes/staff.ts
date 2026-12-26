@@ -189,8 +189,6 @@ router.get(
       }
 
       const staffUser = staffRows[0];
-      const staffUsername = staffUser.username;
-      const staffTg = staffUser.telegram_username ?? "";
 
       // The drill-down window (see drillWindow) and the parameters that go with
       // it. The staff row is joined as `su` by every query below, both to
@@ -204,41 +202,13 @@ router.get(
       const drillParams  = [...dp, ...drill.extraParams];
       const notASale     = dp.length ? ` AND (${SALE_WHERE_O})` : "";
 
-      // Order attribution condition for this staff member across:
-      //  1. created_by_staff_id (direct creator)
-      //  2. assigned_to matching username or telegram handle
-      //  3. order_status_history changed_by matching username or telegram handle
-      //  4. delivery_assignments driver_username matching username or telegram handle
-      const staffMatchClause = `(
-        o.created_by_staff_id = ?
-        OR o.assigned_to LIKE CONCAT('%', ?, '%')
-        OR (? != '' AND o.assigned_to LIKE CONCAT('%', ?, '%'))
-        OR EXISTS (
-          SELECT 1 FROM order_status_history osh
-          WHERE osh.order_id = o.id
-            AND (
-              osh.changed_by = ?
-              OR (? != '' AND LOWER(osh.changed_by) = LOWER(?))
-            )
-        )
-        OR EXISTS (
-          SELECT 1 FROM delivery_assignments da
-          WHERE da.order_id = o.id
-            AND (
-              da.driver_username = ?
-              OR (? != '' AND LOWER(da.driver_username) = LOWER(?))
-            )
-        )
-      )`;
-      const staffMatchArgs: unknown[] = [
-        staffId,
-        staffUsername,
-        staffTg, staffTg,
-        staffUsername,
-        staffTg, staffTg,
-        staffUsername,
-        staffTg, staffTg,
-      ];
+      // Sales attribution counts ONLY the staff member who actually created
+      // the order (`created_by_staff_id`). Changing an order's status, editing
+      // its items, or overriding a price is still recorded in
+      // `order_status_history` / `audit_log`, but never transfers or duplicates
+      // order ownership onto another staff member or admin.
+      const staffMatchClause = `o.created_by_staff_id = ?`;
+      const staffMatchArgs: unknown[] = [staffId];
 
       // ── 2. Summary KPIs ──────────────────────────────────────────
       // Sales, split into delivered and still open so an open order is never
@@ -398,8 +368,10 @@ router.get(
       ) as [any[], any];
 
       // ── 9. Delivery workload (drivers only) ──────────────────────────
-      // Sourced from delivery_assignments (Telegram bot claims) as well as
-      // order_status_history & assigned_to for delivery staff (e.g. Twedros).
+      // Sourced from delivery_assignments (Telegram bot claims) and
+      // orders.assigned_to (legacy assignments). Status edits in
+      // order_status_history are deliberately excluded so updating an order's
+      // status never counts as delivering it.
       let delivery: Record<string, number> | null = null;
       if (staffUser.role === 'delivery' || staffUser.role === 'driver' || staffUser.telegram_username) {
         const tgUsername = staffUser.telegram_username ?? "";
@@ -446,7 +418,7 @@ router.get(
 
              UNION
 
-             -- Deliveries via order_status_history or assigned_to
+             -- Deliveries via assigned_to (excluding status-change history)
              SELECT o.id AS order_id, o.status, o.total, o.delivery_date, dh.delivered_at
              FROM orders o
              LEFT JOIN (
@@ -456,23 +428,15 @@ router.get(
                GROUP BY order_id
              ) dh ON dh.order_id = o.id
              WHERE o.deleted_at IS NULL
+               AND o.created_at BETWEEN ? AND ?
                AND (
                  o.assigned_to LIKE CONCAT('%', ?, '%')
                  OR (? != '' AND o.assigned_to LIKE CONCAT('%', ?, '%'))
-                 OR EXISTS (
-                   SELECT 1 FROM order_status_history osh
-                   WHERE osh.order_id = o.id
-                     AND (
-                       osh.changed_by = ?
-                       OR (? != '' AND LOWER(osh.changed_by) = LOWER(?))
-                     )
-                     AND osh.created_at BETWEEN ? AND ?
-                 )
                )
            ) sub`,
           [
             uName, tgUsername, tgUsername, fromDate, toDate,
-            uName, tgUsername, tgUsername, uName, tgUsername, tgUsername, fromDate, toDate,
+            fromDate, toDate, uName, tgUsername, tgUsername,
           ]
         ) as [any[], any];
 
